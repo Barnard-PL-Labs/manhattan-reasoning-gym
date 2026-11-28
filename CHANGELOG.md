@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+### Changed
+
+- `mrg run --local` / `App(local=True)` builds in the public
+  `ghcr.io/manhattanreasoning/mrg-sandbox:latest` image by default, pulled
+  for linux/amd64 on each run (a copy already on disk is used if the pull
+  fails). The build pipeline is now public (`cloud_fpga_firmware.compiler` in
+  mrg-sandbox), so you no longer need to build a `mrg-local-build` image from
+  the private Cloud repo. Pin a version with `$MRG_LOCAL_BUILD_IMAGE` (a sha
+  tag or a digest). An older `mrg-local-build` image still works: the build
+  falls back to the pipeline's old import path, and local tags are not pulled.
+
 ## 0.3.0
 
 ### Changed

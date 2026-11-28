@@ -167,10 +167,12 @@ gets a new one.
 to flash and run it. It is useful when the server build queue is busy or you
 want the build log on your disk.
 
-```bash
-# one-time: build the pinned build image from the Manhattan-Reasoning-Cloud repo
-docker build --platform linux/amd64 -f infra/fargate/Dockerfile -t mrg-local-build:latest .
+It builds in the public toolchain image,
+`ghcr.io/manhattanreasoning/mrg-sandbox`, which carries the same build pipeline
+the cloud runs (`cloud_fpga_firmware.compiler`). The SDK pulls it for you
+(linux/amd64, the platform the cloud builds on); nothing to build first.
 
+```bash
 mrg run --local examples/app.py
 mrg run --local examples/app.py --sys-clk 75e6 --timing-target-mhz 80
 ```
@@ -203,7 +205,11 @@ run `mrg run --local` again).
 
 In Python, use `mrg.cloud.App(..., local=True)`. Notes:
 
-- Needs Docker. Set `$MRG_LOCAL_BUILD_IMAGE` to use another image tag or digest.
+- Needs Docker. Set `$MRG_LOCAL_BUILD_IMAGE` to pin the image: a sha tag
+  (`ghcr.io/manhattanreasoning/mrg-sandbox:<12-char commit>`), a digest, or a
+  local tag (local tags are not pulled). The manifest records the digest used.
+  On Apple silicon the amd64 image runs under emulation, so builds are slower
+  than in the cloud.
 - One local build in flight per user: the server answers a second job
   request with `402 build_in_flight`. With a flash-time-identity image two
   `mrg run --local` can build at once; the second waits (up to 10 minutes)

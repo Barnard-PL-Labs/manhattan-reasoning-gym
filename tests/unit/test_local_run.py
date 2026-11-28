@@ -135,12 +135,20 @@ def test_upload_bitstream_sends_file_and_manifest(monkeypatch, tmp_path):
 
 
 def _fake_docker(
-    monkeypatch, *, run_rc=0, write_bit=True, digest="sha256:img", litex_log=None
+    monkeypatch,
+    *,
+    run_rc=0,
+    write_bit=True,
+    digest="sha256:img",
+    litex_log=None,
+    pull_rc=0,
 ):
     calls = []
 
     def fake_run(cmd, capture_output=True, text=True):
         calls.append(cmd)
+        if cmd[:2] == ["docker", "pull"]:
+            return subprocess.CompletedProcess(cmd, pull_rc, "", "pull denied")
         if cmd[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0 if digest else 1, digest, "")
         if cmd[:2] == ["git", "-C"]:
@@ -205,12 +213,57 @@ def test_build_failure_raises_with_log(monkeypatch, tmp_path):
     assert "stage log" in (tmp_path / "o" / "build.log").read_text()
 
 
-def test_missing_image_explains_how_to_build_it(monkeypatch, tmp_path):
+def test_missing_image_points_at_the_public_image(monkeypatch, tmp_path):
     design = tmp_path / "design.py"
     design.write_text("# design\n")
-    _fake_docker(monkeypatch, digest="")
-    with pytest.raises(SandboxUnavailableError, match="infra/fargate/Dockerfile"):
+    _fake_docker(monkeypatch, digest="", pull_rc=1)
+    with pytest.raises(SandboxUnavailableError, match="pull denied") as exc:
         _local_bitstream.build_bitstream(design, slot_id=0, out_dir=tmp_path)
+    assert "ghcr.io/manhattanreasoning/mrg-sandbox:latest" in str(exc.value)
+
+
+def test_the_default_image_is_the_public_one_pulled_for_amd64(monkeypatch, tmp_path):
+    monkeypatch.delenv("MRG_LOCAL_BUILD_IMAGE", raising=False)
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    calls = _fake_docker(monkeypatch)
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "out")
+    pull = next(c for c in calls if c[:2] == ["docker", "pull"])
+    assert pull[-1] == "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
+    assert pull[pull.index("--platform") + 1] == "linux/amd64"
+
+
+def test_an_offline_pull_falls_back_to_the_local_copy(monkeypatch, tmp_path):
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    _fake_docker(monkeypatch, pull_rc=1)
+    built = _local_bitstream.build_bitstream(design, out_dir=tmp_path / "out")
+    assert built.manifest["image_digest"] == "sha256:img"
+
+
+def test_a_local_tag_is_not_pulled(monkeypatch, tmp_path):
+    monkeypatch.setenv("MRG_LOCAL_BUILD_IMAGE", "mrg-local-build:latest")
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    calls = _fake_docker(monkeypatch)
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "out")
+    assert not any(c[:2] == ["docker", "pull"] for c in calls)
+
+
+def test_the_build_prefers_the_public_pipeline_and_falls_back(monkeypatch, tmp_path):
+    """New images: cloud_fpga_firmware.compiler in /opt/venv. Older private
+    images: cloud_fpga_orchestrator.compiler in /opt/runner-venv."""
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    calls = _fake_docker(monkeypatch)
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "out")
+    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    assert run[run.index("--entrypoint") + 1] == "/bin/sh"
+    launch, script = run[run.index("-c") + 1], run[run.index("-c") + 2]
+    assert launch.index("/opt/venv/bin/python") < launch.index("/opt/runner-venv")
+    assert script.index("cloud_fpga_firmware.compiler") < script.index(
+        "cloud_fpga_orchestrator.compiler"
+    )
 
 
 # --- build summary --------------------------------------------------------------
@@ -572,12 +625,12 @@ def test_expired_reservation_tells_the_user_to_rerun(monkeypatch, tmp_path, loca
         local_app._program()
 
 
-def test_old_image_against_flash_time_server_says_to_rebuild_the_image(
+def test_old_image_against_flash_time_server_says_to_use_the_public_image(
     monkeypatch, tmp_path, local_app
 ):
     events = []
     _wire(monkeypatch, tmp_path, events, reservation=NEW_RESERVATION)
-    with pytest.raises(_local_bitstream.LocalBuildError, match="Rebuild the image"):
+    with pytest.raises(_local_bitstream.LocalBuildError, match="current public image"):
         local_app._program()
     assert events == [("reserve", False), ("cancel", "job-0123456789")]
 

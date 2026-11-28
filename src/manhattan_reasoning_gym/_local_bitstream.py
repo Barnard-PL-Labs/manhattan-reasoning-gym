@@ -25,8 +25,12 @@ host makes once it assigns identity at flash time.
 It runs in the build image, never on the host toolchain: the image pins the
 toolchain the Cloud itself uses, and the manifest records that image's digest
 so any run can be traced back to the exact build environment. The image is
-``$MRG_LOCAL_BUILD_IMAGE`` (default ``mrg-local-build:latest``, built from the
-Cloud repo's ``infra/fargate/Dockerfile``).
+``$MRG_LOCAL_BUILD_IMAGE``, by default the public
+``ghcr.io/manhattanreasoning/mrg-sandbox:latest``, which carries the build
+pipeline (``cloud_fpga_firmware.compiler``) the cloud builds run. Set it to a sha
+tag (``...mrg-sandbox:<12-char commit>``) or a digest to pin one. An older
+private ``mrg-local-build`` image still works: the build falls back to the
+pipeline's old import path.
 """
 
 from __future__ import annotations
@@ -44,7 +48,10 @@ from pathlib import Path
 
 from ._local_build import SandboxUnavailableError
 
-DEFAULT_LOCAL_BUILD_IMAGE = "mrg-local-build:latest"
+DEFAULT_LOCAL_BUILD_IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
+#: Every container runs amd64, the platform the cloud builds on, so a local
+#: bitstream comes from the same toolchain binaries.
+_PLATFORM = "linux/amd64"
 DEFAULT_SYS_CLK_FREQ = 50_000_000
 
 #: Size of the identity ROM: one DP16KD block in 512 x 36 mode.
@@ -76,8 +83,10 @@ PLACEHOLDER_SHA256 = (
     "e54a7cffc8d2a54a770774b89a03d968002ca0e68c7a33223a90e2660201a54d"
 )
 
-# Runs inside the image. Calls the build server's own pipeline; prints the
-# failing stage and its log on error so the user sees why a build broke.
+# Runs inside the image. Calls the build server's own pipeline -- the public
+# cloud_fpga_firmware.compiler, or in an image from before it was public, the
+# same code under its old private name; prints the failing stage and its log
+# on error so the user sees why a build broke.
 # Passes the slot only to a pipeline that still takes one (an empty slot means
 # "none": a flash-time-identity build ignores it). Copies the PnR log and the
 # stage timeline out either way so the SDK can summarise or explain the build.
@@ -85,7 +94,10 @@ _BUILD_SCRIPT = r"""
 import inspect, shutil, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from cloud_fpga_orchestrator.compiler import BuildError, run_pipeline
+try:
+    from cloud_fpga_firmware.compiler import BuildError, run_pipeline
+except ImportError:
+    from cloud_fpga_orchestrator.compiler import BuildError, run_pipeline
 
 design, slot, clk, target, top = sys.argv[1:6]
 kwargs = dict(
@@ -114,6 +126,16 @@ with TemporaryDirectory(prefix="mrg-local-") as scratch:
     shutil.copyfile(result.bitstream_path, "/output/design.bit")
     print(result.logs.get("timeline", ""))
 """
+
+# Picks the interpreter that has the pipeline and runs _BUILD_SCRIPT with it
+# ($0 is the script, "$@" its arguments). The public image keeps it in the
+# toolchain venv; an older private image kept it in a separate runner venv.
+_LAUNCH = (
+    'for py in /opt/venv/bin/python /opt/runner-venv/bin/python; do '
+    '"$py" -c "import cloud_fpga_firmware.compiler" 2>/dev/null '
+    '&& exec "$py" -c "$0" "$@"; '
+    'done; exec /opt/runner-venv/bin/python -c "$0" "$@"'
+)
 
 # Runs inside the image: swap the placeholder identity for a board's identity.
 # ecpbram exits 0 and changes nothing when the --from pattern is absent, so
@@ -172,17 +194,35 @@ def _require_docker() -> None:
         )
 
 
+def _from_registry(image: str) -> bool:
+    """True for a registry reference (``host/name:tag``), not a local tag or id."""
+    return "/" in image and not image.startswith("sha256:")
+
+
 def _image_digest(image: str) -> str:
+    # A registry image is pulled (for amd64) every time: cheap when it is
+    # current, and it keeps ``latest`` meaning latest. Offline, a copy that is
+    # already here is used as is.
+    pull_error = ""
+    if _from_registry(image):
+        pull = subprocess.run(
+            ["docker", "pull", "--quiet", "--platform", _PLATFORM, image],
+            capture_output=True, text=True,
+        )
+        if pull.returncode != 0:
+            pull_error = (pull.stderr or pull.stdout).strip()[-300:]
     proc = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", image],
         capture_output=True, text=True,
     )
     digest = proc.stdout.strip()
     if proc.returncode != 0 or not digest:
+        why = f" (docker pull: {pull_error})" if pull_error else ""
         raise SandboxUnavailableError(
-            f"local build image {image!r} not found. Build it from the Cloud repo "
-            f"(docker build --platform linux/amd64 -f infra/fargate/Dockerfile "
-            f"-t {DEFAULT_LOCAL_BUILD_IMAGE} .) or set $MRG_LOCAL_BUILD_IMAGE."
+            f"local build image {image!r} is not available{why}. It is the "
+            f"public toolchain image: docker pull --platform {_PLATFORM} "
+            f"{DEFAULT_LOCAL_BUILD_IMAGE} (or set $MRG_LOCAL_BUILD_IMAGE to "
+            "another tag or digest)."
         )
     return digest
 
@@ -245,7 +285,7 @@ def identity_placeholder(image: str) -> list[int] | None:
     """
     proc = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", "linux/amd64", "--network=none",
+            "docker", "run", "--rm", "--platform", _PLATFORM, "--network=none",
             "--entrypoint", "/bin/sh", image, "-c", _PROBE_SCRIPT,
         ],
         capture_output=True, text=True,
@@ -262,8 +302,8 @@ def identity_placeholder(image: str) -> list[int] | None:
         raise LocalBuildError(
             f"the local build image's identity placeholder (sha256 {digest}) "
             f"is not the pinned one ({PLACEHOLDER_SHA256}); the board host "
-            "would refuse to flash its bitstreams. Rebuild the image from the "
-            "current Cloud repo."
+            "would refuse to flash its bitstreams. Use the current public "
+            f"image ({DEFAULT_LOCAL_BUILD_IMAGE})."
         )
     return parse_identity_hex(proc.stdout)
 
@@ -335,7 +375,7 @@ def patch_identity(
     patched = out_dir / f"design.slot{slot_id}.bit"
     proc = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", "linux/amd64", "--network=none",
+            "docker", "run", "--rm", "--platform", _PLATFORM, "--network=none",
             "--entrypoint", "/bin/bash",
             "-v", f"{out_dir}:/output",
             image, "-c", _PATCH_SCRIPT, "patch",
@@ -396,11 +436,11 @@ def build_bitstream(
     clk = sys_clk_freq or DEFAULT_SYS_CLK_FREQ
 
     cmd = [
-        "docker", "run", "--rm", "--platform", "linux/amd64", "--network=none",
-        "--entrypoint", "/opt/runner-venv/bin/python",
+        "docker", "run", "--rm", "--platform", _PLATFORM, "--network=none",
+        "--entrypoint", "/bin/sh",
         "-v", f"{design.parent}:/design:ro",
         "-v", f"{out_dir}:/output",
-        digest, "-c", _BUILD_SCRIPT,
+        digest, "-c", _LAUNCH, _BUILD_SCRIPT,
         f"/design/{design.name}", "" if slot_id is None else str(slot_id),
         str(clk), str(timing_target_mhz or ""), top or "",
     ]

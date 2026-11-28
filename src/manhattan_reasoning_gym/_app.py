@@ -409,9 +409,9 @@ class App:
                 raise LocalBuildError(
                     "the server assigns each board its network identity at "
                     "flash time, but this local build image bakes it in at "
-                    "build time. Rebuild the image from the current Cloud repo "
-                    "(docker build --platform linux/amd64 -f "
-                    "infra/fargate/Dockerfile -t mrg-local-build:latest .)."
+                    "build time. Use the current public image (unset "
+                    "$MRG_LOCAL_BUILD_IMAGE, or docker pull --platform "
+                    "linux/amd64 ghcr.io/manhattanreasoning/mrg-sandbox:latest)."
                 )
             out_dir = Path(tempfile.mkdtemp(prefix=f"mrg-local-{job_id[:8]}-"))
             print(

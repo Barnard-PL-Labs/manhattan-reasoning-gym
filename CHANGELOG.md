@@ -9,7 +9,8 @@
   (register map v1, words 10-11, answered by the SoC instead of your design).
   `app.solve_cycles()` reads it (HI/LO/HI, safe while it runs) and
   `app.design_clock_hz` is the achieved design clock to divide it by. It is
-  set from the finished build and updated by `app.reclock()`. Works with
+  set from the finished build and updated by `app.reclock()`;
+  `app.has_solve_cycle_counter` says whether the server built the counter. Works with
   `mrg run --local`. Needs a server with the counter; an older server builds
   without it and the SDK says so.
 - `mrg job` shows the achieved design clock and whether the counter is on.

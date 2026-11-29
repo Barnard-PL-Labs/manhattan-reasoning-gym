@@ -202,6 +202,10 @@ class App:
         # the build is flashed (None if the server didn't report one) and
         # updated by reclock(). Divide solve_cycles() by it for seconds.
         self.design_clock_hz: float | None = None
+        # Whether the bitstream on the board has the counter, as the server
+        # reported it (False if not requested, or a server/image without it).
+        # Only then do words 10-11 come from the SoC rather than the design.
+        self.has_solve_cycle_counter = False
         # Build the bitstream on this machine instead of the build server
         # (`mrg run --local`): reserve a slot, build in the pinned image,
         # upload, then the server flashes it exactly like a cloud build.
@@ -483,7 +487,8 @@ class App:
         self.session_id = session_id
         hz = job.get("design_clock_hz")
         self.design_clock_hz = float(hz) if isinstance(hz, int | float) else None
-        if self.solve_cycle_counter and job.get("solve_cycle_counter") is not True:
+        self.has_solve_cycle_counter = job.get("solve_cycle_counter") is True
+        if self.solve_cycle_counter and not self.has_solve_cycle_counter:
             print(
                 f"[{self.name}] warning: the solve-cycle counter was requested "
                 "but the server did not report building it (an older server "
@@ -562,7 +567,8 @@ class App:
         high halves differ, so it is safe while the counter runs. Divide by
         ``design_clock_hz`` for seconds.
 
-        Only meaningful for a build made with ``solve_cycle_counter=True``;
+        Only meaningful when ``has_solve_cycle_counter`` is true (the build
+        was made with ``solve_cycle_counter=True`` and the server built it);
         otherwise words 10-11 are the design's own.
         """
         while True:

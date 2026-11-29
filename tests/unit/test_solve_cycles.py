@@ -80,6 +80,7 @@ def test_the_flashed_jobs_clock_is_kept(app, monkeypatch):
     app._wait_for_board("job-1")
     assert app.session_id == "s-2"
     assert app.design_clock_hz == 49_846_153.8
+    assert app.has_solve_cycle_counter is True
 
 
 def test_a_server_without_the_counter_is_warned_about(app, monkeypatch, capsys):
@@ -87,6 +88,7 @@ def test_a_server_without_the_counter_is_warned_about(app, monkeypatch, capsys):
     app.solve_cycle_counter = True
     app._wait_for_board("job-1")
     assert app.design_clock_hz is None
+    assert app.has_solve_cycle_counter is False
     assert "did not report building it" in capsys.readouterr().out
 
 

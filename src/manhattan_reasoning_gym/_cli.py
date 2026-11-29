@@ -214,6 +214,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.sys_clk_freq = args.sys_clk_freq
     if args.timing_target_mhz is not None:
         app.timing_target_mhz = args.timing_target_mhz
+    if getattr(args, "solve_cycle_counter", False):
+        app.solve_cycle_counter = True
     if getattr(args, "sources", None):
         app.sources = list(app.sources or []) + args.sources
     if getattr(args, "include_dir", None) is not None:
@@ -596,6 +598,12 @@ def cmd_job(args: argparse.Namespace) -> None:
     print(f"  {'created at:':<14} {d['created_at']}")
     print(f"  {'updated at:':<14} {d['updated_at']}")
     print(f"  {'elapsed:':<14} {_job_elapsed(d, datetime.now(UTC))}")
+    if isinstance(d.get("design_clock_hz"), int | float):
+        mhz = d["design_clock_hz"] / 1e6
+        print(f"  {'design clock:':<14} {mhz:.6f} MHz (achieved)")
+    if d.get("solve_cycle_counter") is not None:
+        on = "on (words 10-11)" if d["solve_cycle_counter"] else "off"
+        print(f"  {'cycle counter:':<14} {on}")
     print()
 
 
@@ -914,6 +922,11 @@ def main() -> None:
     run_p.add_argument("--top", default=None,
                        help="override the Verilog top-module disambiguator "
                             "set in the file (ignored for an Amaranth design)")
+    run_p.add_argument("--solve-cycle-counter", action="store_true",
+                       dest="solve_cycle_counter",
+                       help="build the SoC with the FPSAT solve-cycle counter "
+                            "(words 10-11 answered by the SoC; read it with "
+                            "app.solve_cycles(), divide by app.design_clock_hz)")
 
     # synth <design.py|design.v>  — local, no cloud
     synth_p = sub.add_parser(

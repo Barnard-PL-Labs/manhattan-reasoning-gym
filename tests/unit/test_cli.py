@@ -379,3 +379,10 @@ def test_board_flag_is_passed_through_for_operators(monkeypatch):
     opened = _patch_open_transport(monkeypatch, _FakeTransport(read_result=[1]))
     _cli.cmd_read(_rw_args(session=None, board=4))
     assert opened[0][1] == 4
+
+
+def test_run_solve_cycle_counter_flag_parsed(monkeypatch):
+    args = _run_main(monkeypatch, ["run", "app.py"], "cmd_run")
+    assert args.solve_cycle_counter is False
+    args = _run_main(monkeypatch, ["run", "app.py", "--solve-cycle-counter"], "cmd_run")
+    assert args.solve_cycle_counter is True

@@ -147,6 +147,29 @@ for hz in (50e6, 75e6, 100e6, 120e6, 150e6):
     print(hz, app.read(0x8))
 ```
 
+**Solve-cycle counter (FPSAT):** `App(..., solve_cycle_counter=True)` (or
+`mrg run --solve-cycle-counter`, or `MRG_SOLVE_CYCLE_COUNTER=1`) builds the SoC
+with the FPSAT register map's solve-cycle counter. Words 10-11 of your
+register window (byte addresses `0x28`/`0x2C`, `CYCLES_LO`/`CYCLES_HI`) are then
+answered by the SoC and never reach your design. The counter counts design-clock
+cycles from a `START` written to word 0 while your design's `STATUS` (word 1)
+is idle, until the SoC sees `DONE` or `REJECTED` in `STATUS`, or an `ABORT`
+is written. It then holds its value until the next accepted `START`.
+`app.solve_cycles()` reads it safely while it runs. `app.design_clock_hz` is
+the clock the PLL actually produces (up to ~1% from what you asked for), so
+the solve time is `app.solve_cycles() / app.design_clock_hz`. After
+`app.reclock()` it is the new variant's clock. `mrg job <id>` shows both.
+Off by default: without it, words 10-11 are your design's like any other.
+It works with `mrg run --local` too.
+
+```python
+app = mrg.App("fpsat", design="design.py", solve_cycle_counter=True)
+app.write(0x0, 1)                      # CTRL.START
+while not app.read(0x4) & 0b110:       # STATUS.DONE | STATUS.REJECTED
+    pass
+print(app.solve_cycles() / app.design_clock_hz, "s")
+```
+
 **Board lifecycle:** the `with app:` form releases the board on exit, but
 `mrg run` does **not** — the reservation persists so you can keep iterating
 with `mrg run --no-program`, `mrg read`, and `mrg write`. Free the board with
@@ -256,6 +279,7 @@ mrg pnr   <design.py> [--sys-clk-mhz N] [--timing-target-mhz N] [--target-mhz N]
                                             # local full-SoC place & route
 mrg run   <file.py> [--no-program] [--session ID]  # reconnect to your session, no rebuild
 mrg run   <file.py> --local                  # build on this machine (Docker), upload, then run
+mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter
 mrg status [SESSION] [--json]
 mrg jobs [--status queued|running|complete|failed|cancelled]
          [--type build|run|reset|all] [-n N | --all] [--json]

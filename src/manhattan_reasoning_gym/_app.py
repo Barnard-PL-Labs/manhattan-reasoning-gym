@@ -186,8 +186,22 @@ class App:
         poll_timeout: float | None = None,
         transport: str | None = None,
         local: bool = False,
+        solve_cycle_counter: bool | None = None,
     ) -> None:
         self.name = name
+        # Build the SoC with the FPSAT solve-cycle counter (words 10-11 answered
+        # by the SoC; see solve_cycles()). Off by default; falls back to
+        # $MRG_SOLVE_CYCLE_COUNTER, and `mrg run --solve-cycle-counter` sets it.
+        if solve_cycle_counter is None:
+            solve_cycle_counter = os.environ.get(
+                "MRG_SOLVE_CYCLE_COUNTER", ""
+            ).strip().lower() in ("1", "true", "yes", "on")
+        self.solve_cycle_counter = solve_cycle_counter
+        # The achieved clock (Hz) of the bitstream on the board -- what the PLL
+        # really produces, which can be up to ~1% from sys_clk_freq. Set once
+        # the build is flashed (None if the server didn't report one) and
+        # updated by reclock(). Divide solve_cycles() by it for seconds.
+        self.design_clock_hz: float | None = None
         # Build the bitstream on this machine instead of the build server
         # (`mrg run --local`): reserve a slot, build in the pinned image,
         # upload, then the server flashes it exactly like a cloud build.
@@ -306,6 +320,7 @@ class App:
             timing_target_mhz=self.timing_target_mhz,
             command=_command_line(),
             project=self.name,
+            **({"solve_cycle_counter": True} if self.solve_cycle_counter else {}),
             **({"sources": self.sources} if self.sources is not None else {}),
             **(
                 {"include_dir": self.include_dir}
@@ -357,6 +372,7 @@ class App:
             timing_target_mhz=self.timing_target_mhz,
             top=self.top,
             image=image,
+            solve_cycle_counter=self.solve_cycle_counter,
         )
         if built.summary:
             print(f"[{self.name}] {built.summary}", flush=True)
@@ -465,6 +481,15 @@ class App:
                 f"{job_id}`."
             )
         self.session_id = session_id
+        hz = job.get("design_clock_hz")
+        self.design_clock_hz = float(hz) if isinstance(hz, int | float) else None
+        if self.solve_cycle_counter and job.get("solve_cycle_counter") is not True:
+            print(
+                f"[{self.name}] warning: the solve-cycle counter was requested "
+                "but the server did not report building it (an older server "
+                "or build image); words 10-11 go to the design.",
+                flush=True,
+            )
         bar.finish()
         self._programmed = True
 
@@ -517,7 +542,34 @@ class App:
                 f"see `mrg logs {queued['job_id']}`"
             )
         self.sys_clk_freq = queued["sys_clk_freq"]
+        # A variant is named by its achieved rate, so this is its f_design.
+        self.design_clock_hz = float(self.sys_clk_freq)
         return self.sys_clk_freq
+
+    #: Byte addresses of the FPSAT solve-cycle counter (register map v1 words
+    #: 10-11, CYCLES_LO / CYCLES_HI), answered by the SoC when the build was
+    #: made with ``solve_cycle_counter=True``.
+    CYCLES_LO_ADDR = 0x28
+    CYCLES_HI_ADDR = 0x2C
+
+    def solve_cycles(self) -> int:
+        """Read the SoC's 64-bit solve-cycle counter (FPSAT register map v1).
+
+        Counts design-clock cycles from an accepted START (a START written
+        while the design was idle) to the SoC seeing DONE or REJECTED in the
+        design's STATUS, or an ABORT; it then holds until the next accepted
+        START. Reads CYCLES_HI, CYCLES_LO, CYCLES_HI and retries if the two
+        high halves differ, so it is safe while the counter runs. Divide by
+        ``design_clock_hz`` for seconds.
+
+        Only meaningful for a build made with ``solve_cycle_counter=True``;
+        otherwise words 10-11 are the design's own.
+        """
+        while True:
+            hi = self.read(self.CYCLES_HI_ADDR)
+            lo = self.read(self.CYCLES_LO_ADDR)
+            if self.read(self.CYCLES_HI_ADDR) == hi:
+                return (hi << 32) | lo
 
     def release(self) -> str:
         """Release the active session, returning the reset job_id.

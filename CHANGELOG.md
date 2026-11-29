@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- `App(..., solve_cycle_counter=True)`, `mrg run --solve-cycle-counter` and
+  `$MRG_SOLVE_CYCLE_COUNTER` build the SoC with the FPSAT solve-cycle counter
+  (register map v1, words 10-11, answered by the SoC instead of your design).
+  `app.solve_cycles()` reads it (HI/LO/HI, safe while it runs) and
+  `app.design_clock_hz` is the achieved design clock to divide it by. It is
+  set from the finished build and updated by `app.reclock()`. Works with
+  `mrg run --local`. Needs a server with the counter; an older server builds
+  without it and the SDK says so.
+- `mrg job` shows the achieved design clock and whether the counter is on.
+
+### Changed
+
+- `mrg job`, `mrg jobs` and `mrg status` never show which board a session is
+  on, for any caller (#42).
+
 ## 0.4.0
 
 ### Changed

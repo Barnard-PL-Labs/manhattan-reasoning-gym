@@ -99,14 +99,19 @@ try:
 except ImportError:
     from cloud_fpga_orchestrator.compiler import BuildError, run_pipeline
 
+import json
 design, slot, clk, target, top = sys.argv[1:6]
+counter = len(sys.argv) > 6 and sys.argv[6] == "1"
 kwargs = dict(
     sys_clk_freq=int(clk),
     timing_target_mhz=float(target) if target else None,
     top=top or None,
 )
-if "fpga_id" in inspect.signature(run_pipeline).parameters:
+params = inspect.signature(run_pipeline).parameters
+if "fpga_id" in params:
     kwargs["fpga_id"] = int(slot or 0)
+if counter and "solve_cycle_counter" in params:
+    kwargs["solve_cycle_counter"] = True
 
 def keep_logs(scratch):
     for name in ("litex.log", "stage_timeline.jsonl"):
@@ -124,6 +129,12 @@ with TemporaryDirectory(prefix="mrg-local-") as scratch:
         sys.exit(1)
     keep_logs(scratch)
     shutil.copyfile(result.bitstream_path, "/output/design.bit")
+    # An image from before these fields reports neither (None).
+    with open("/output/result.json", "w") as f:
+        json.dump({
+            "design_clock_hz": getattr(result, "design_clock_hz", None),
+            "solve_cycle_counter": getattr(result, "solve_cycle_counter", None),
+        }, f)
     print(result.logs.get("timeline", ""))
 """
 
@@ -412,6 +423,7 @@ def build_bitstream(
     timing_target_mhz: float | None = None,
     top: str | None = None,
     image: str | None = None,
+    solve_cycle_counter: bool = False,
 ) -> LocalBitstream:
     """Build ``design`` into ``out_dir``.
 
@@ -425,6 +437,11 @@ def build_bitstream(
     built_at) and a timing/utilisation summary. ``build.log`` in ``out_dir``
     holds the stage timeline and summary on success, the failing stage's log
     on failure.
+
+    ``solve_cycle_counter=True`` builds the SoC with the FPSAT solve-cycle
+    counter (``MRG_SOLVE_CYCLE_COUNTER=1`` in the container). The manifest then
+    carries ``solve_cycle_counter`` (false if the image's pipeline didn't
+    build it) and ``design_clock_hz`` (the achieved clock, when reported).
     """
     _require_docker()
     design = Path(design).resolve()
@@ -438,11 +455,13 @@ def build_bitstream(
     cmd = [
         "docker", "run", "--rm", "--platform", _PLATFORM, "--network=none",
         "--entrypoint", "/bin/sh",
+        *(["-e", "MRG_SOLVE_CYCLE_COUNTER=1"] if solve_cycle_counter else []),
         "-v", f"{design.parent}:/design:ro",
         "-v", f"{out_dir}:/output",
         digest, "-c", _LAUNCH, _BUILD_SCRIPT,
         f"/design/{design.name}", "" if slot_id is None else str(slot_id),
         str(clk), str(timing_target_mhz or ""), top or "",
+        *(["1"] if solve_cycle_counter else []),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     bit = out_dir / "design.bit"
@@ -469,8 +488,28 @@ def build_bitstream(
     )
     if (rev := _source_revision(design.parent)) is not None:
         manifest["source_revision"] = rev
+    # Only with the counter asked for: a server from before these manifest
+    # fields refuses unknown ones, and a plain build has no use for them.
+    if solve_cycle_counter:
+        reported = _pipeline_report(out_dir)
+        hz = reported.get("design_clock_hz")
+        if isinstance(hz, int | float) and not isinstance(hz, bool) and hz > 0:
+            manifest["design_clock_hz"] = float(hz)
+        manifest["solve_cycle_counter"] = reported.get("solve_cycle_counter") is True
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return LocalBitstream(path=bit, manifest=manifest, summary=summary)
+
+
+def _pipeline_report(out_dir: Path) -> dict:
+    """What the image's pipeline said about the build (``result.json``).
+
+    Empty for an image from before these fields, or if the file is unreadable.
+    """
+    try:
+        doc = json.loads((out_dir / "result.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
 
 
 # -- build summary -----------------------------------------------------------------

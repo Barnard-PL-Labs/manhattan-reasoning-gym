@@ -366,6 +366,22 @@ def _resolve_session(wanted: str | None, api_key: str, api_url: str) -> str:
     sys.exit(f"error: you hold several sessions ({listed}); pick one with --session.")
 
 
+def _without_board(value):
+    """``value`` with every ``fpga_id`` key removed.
+
+    The server sends board ids to admins only, so without this an admin's
+    ``mrg job``/``mrg jobs``/``mrg status`` would show which board a session
+    landed on while everyone else's never does. Those commands print the
+    same thing for every caller; board ids belong to ``mrg admin`` and
+    ``mrg status --board/--boards``.
+    """
+    if isinstance(value, dict):
+        return {k: _without_board(v) for k, v in value.items() if k != "fpga_id"}
+    if isinstance(value, list):
+        return [_without_board(v) for v in value]
+    return value
+
+
 def _target(args: argparse.Namespace, api_key: str, api_url: str):
     """What a board command acts on: an admin's --board, else your session."""
     board = getattr(args, "board", None)
@@ -376,8 +392,6 @@ def _target(args: argparse.Namespace, api_key: str, api_url: str):
 
 def _print_session(d: dict, now: datetime) -> None:
     print(f"\n  session {d['session_id']}")
-    if d.get("fpga_id") is not None:  # only ever sent to admins
-        print(f"  {'board:':<14} {d['fpga_id']}")
     print(f"  {'state:':<14} {_fmt_state(d['state'])}")
     print(f"  {'held for:':<14} {_elapsed_since(d.get('created_at'), now)}")
     print(f"  {'expires at:':<14} {d.get('expires_at', '-')}")
@@ -441,9 +455,9 @@ def cmd_status(args: argparse.Namespace) -> None:
             data = _client.get_fpga(board, api_key, api_url)
         elif getattr(args, "session", None) is not None:
             sid = _resolve_session(args.session, api_key, api_url)
-            data = _client.get_session(sid, api_key, api_url)
+            data = _without_board(_client.get_session(sid, api_key, api_url))
         else:
-            data = _client.list_sessions(api_key, api_url)
+            data = _without_board(_client.list_sessions(api_key, api_url))
     except requests.HTTPError as exc:
         _request_failed(exc)
     if args.json:
@@ -495,9 +509,10 @@ _DEFAULT_JOBS_LIMIT = 10
 
 def cmd_jobs(args: argparse.Namespace) -> None:
     api_key, api_url = _creds(args)
-    jobs = _client.list_jobs(api_key, api_url, status=args.status)
+    jobs = _without_board(_client.list_jobs(api_key, api_url, status=args.status))
     if args.json:
-        # Raw server response, unfiltered: scripts depend on its shape.
+        # The server's response, unfiltered apart from board ids (which only
+        # admins are sent; see _without_board): scripts depend on its shape.
         print(json.dumps(jobs, indent=2))
         return
 
@@ -564,7 +579,9 @@ def _job_id(args: argparse.Namespace, api_key: str, api_url: str) -> str:
 
 def cmd_job(args: argparse.Namespace) -> None:
     api_key, api_url = _creds_optional(args)
-    d = _client.get_job(_job_id(args, api_key, api_url), api_key, api_url)
+    d = _without_board(
+        _client.get_job(_job_id(args, api_key, api_url), api_key, api_url)
+    )
     if args.json:
         print(json.dumps(d, indent=2))
         return
@@ -574,8 +591,6 @@ def cmd_job(args: argparse.Namespace) -> None:
     )
     print(f"\n  {'job_id:':<14} {d['job_id']}")
     print(f"  {'session:':<14} {session_display}")
-    if d.get("fpga_id") is not None:  # only ever sent to admins
-        print(f"  {'board:':<14} {d['fpga_id']}")
     print(f"  {'type:':<14} {d['type']}")
     print(f"  {'status:':<14} {_fmt_status(d['status'])}")
     print(f"  {'created at:':<14} {d['created_at']}")

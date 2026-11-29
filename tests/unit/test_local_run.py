@@ -756,3 +756,48 @@ def test_local_rejects_multi_file_projects(local_app):
     local_app.sources = ["rtl/a.v"]
     with pytest.raises(ValueError, match="single design file"):
         local_app._program()
+
+
+def test_build_with_the_counter_asks_the_pipeline_and_records_the_clock(
+    monkeypatch, tmp_path
+):
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    calls = _fake_docker(monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    # What the image's pipeline leaves next to the bitstream.
+    (out / "result.json").write_text(
+        json.dumps({"design_clock_hz": 59_999_400.0, "solve_cycle_counter": True})
+    )
+
+    built = _local_bitstream.build_bitstream(
+        design, out_dir=out, sys_clk_freq=60_000_000, solve_cycle_counter=True
+    )
+
+    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    assert "MRG_SOLVE_CYCLE_COUNTER=1" in run
+    assert run[-1] == "1"
+    assert built.manifest["design_clock_hz"] == 59_999_400.0
+    assert built.manifest["solve_cycle_counter"] is True
+
+
+def test_an_old_image_reports_no_counter(monkeypatch, tmp_path):
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    _fake_docker(monkeypatch)
+    built = _local_bitstream.build_bitstream(
+        design, out_dir=tmp_path / "out", solve_cycle_counter=True
+    )
+    assert built.manifest["solve_cycle_counter"] is False
+    assert "design_clock_hz" not in built.manifest
+
+
+def test_without_the_counter_the_manifest_is_unchanged(monkeypatch, tmp_path):
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    calls = _fake_docker(monkeypatch)
+    built = _local_bitstream.build_bitstream(design, out_dir=tmp_path / "out")
+    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    assert not any("MRG_SOLVE_CYCLE_COUNTER" in part for part in run)
+    assert "solve_cycle_counter" not in built.manifest

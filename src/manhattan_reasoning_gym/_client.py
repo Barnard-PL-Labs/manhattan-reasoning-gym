@@ -97,6 +97,7 @@ def submit(
     include_dir: str | None = None,
     command: str | None = None,
     project: str | None = None,
+    solve_cycle_counter: bool = False,
 ) -> str:
     """Submit a design for build_and_program and return its job id.
 
@@ -115,6 +116,13 @@ def submit(
     name. ``App`` sends both, with secret values in the command hidden
     (``_app._command_line``); a build submitted without them shows neither.
     Both are cut to the length the server keeps.
+
+    ``solve_cycle_counter=True`` builds the SoC with the FPSAT solve-cycle
+    counter: words 10-11 of the design's register window (byte addresses
+    0x28/0x2C) are answered by the SoC, counting design-clock cycles from an
+    accepted START to DONE/REJECTED/ABORT, and never reach the design. The
+    finished job reports ``design_clock_hz``, the achieved clock to divide
+    the count by. A server from before the counter ignores the field.
     """
     # Inspect local dependencies without importing or executing the design.
     url = f"{api_url}/submit"
@@ -129,6 +137,8 @@ def submit(
         data["sys_clk_freq"] = str(sys_clk_freq)
     if timing_target_mhz:
         data["timing_target_mhz"] = str(timing_target_mhz)
+    if solve_cycle_counter:
+        data["solve_cycle_counter"] = "true"
     # Shown on the web dashboard; older servers ignore them.
     if command:
         data["command"] = command[:1000]

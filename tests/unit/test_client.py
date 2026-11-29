@@ -144,3 +144,19 @@ def test_wait_job_returns_once_the_job_is_terminal(monkeypatch):
     )
     monkeypatch.setattr(_client.time, "sleep", lambda _s: None)
     assert _client.wait_job("j1", "key", "https://api.example")["status"] == "complete"
+
+
+def test_submit_sends_the_solve_cycle_counter_only_when_asked(monkeypatch, tmp_path):
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    seen = []
+
+    def fake_post(url, headers, files, data):
+        seen.append(data)
+        return _FakeResponse()
+
+    monkeypatch.setattr(_client.requests, "post", fake_post)
+    _client.submit(str(design), "key", "https://api.example")
+    _client.submit(str(design), "key", "https://api.example", solve_cycle_counter=True)
+    assert seen[0] is None
+    assert seen[1] == {"solve_cycle_counter": "true"}

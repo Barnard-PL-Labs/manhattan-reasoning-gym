@@ -97,4 +97,6 @@ def test_limit_and_all_are_mutually_exclusive():
 
 
 def test_json_stays_raw_and_unfiltered(run_jobs):
-    assert json.loads(run_jobs("--json", "-n", "1")) == JOBS
+    # Unfiltered apart from board ids, which only admins are ever sent.
+    expected = [{k: v for k, v in j.items() if k != "fpga_id"} for j in JOBS]
+    assert json.loads(run_jobs("--json", "-n", "1")) == expected

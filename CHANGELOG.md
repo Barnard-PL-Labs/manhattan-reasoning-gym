@@ -10,15 +10,16 @@
   `app.solve_cycles()` reads it (HI/LO/HI, safe while it runs) and
   `app.design_clock_hz` is the achieved design clock to divide it by. It is
   set from the finished build and updated by `app.reclock()`;
-  `app.has_solve_cycle_counter` says whether the server built the counter. Works with
-  `mrg run --local`. Needs a server with the counter; an older server builds
+  `app.has_solve_cycle_counter` says whether the server built the counter.
+  Works with `mrg run --local`. Needs a server with the counter; an older server builds
   without it and the SDK says so.
 - `mrg job` shows the achieved design clock and whether the counter is on.
 
 ### Changed
 
-- `mrg job`, `mrg jobs` and `mrg status` never show which board a session is
-  on, for any caller (#42).
+- `mrg job`, `mrg jobs` and `mrg status` never show board ids, in text or
+  `--json`, for any caller (#42). Board ids stay in `mrg admin` and
+  `mrg status --board/--boards`.
 
 ## 0.4.0
 

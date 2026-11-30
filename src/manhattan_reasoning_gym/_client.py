@@ -41,8 +41,14 @@ DEFAULT_POLL_TIMEOUT = float(os.environ.get("MRG_POLL_TIMEOUT", 14400.0))
 # restart during a deploy, a network blip) for this long before giving up.
 _POLL_OUTAGE_GRACE = 300.0
 _RETRY_STATUSES = frozenset({502, 503, 504})
-# Per-request cap, so one hung connection can't stall a poll loop forever.
+# Per-request cap, so one hung connection can't stall a caller forever. Every
+# request in the SDK passes one: `requests` has no default timeout, so a
+# connection that dies silently (Wi-Fi drop, proxy reset) would otherwise block
+# for good. A timeout raises requests.Timeout, which callers can retry.
 _REQUEST_TIMEOUT = 30.0
+# Uploads (design source, project bundle, local bitstream) may be large on a
+# slow link: connect within 10 s, then allow 5 min between bytes.
+_UPLOAD_TIMEOUT = (10.0, 300.0)
 
 # Sent with every build: tells the server this client reaches its board by
 # session id (/sessions/{id}/...), so it may hand it one.
@@ -71,6 +77,7 @@ def exchange_github_token(github_token: str, api_url: str) -> dict:
     resp = requests.post(
         f"{api_url}/auth/github/exchange",
         json={"github_token": github_token},
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     return resp.json()
@@ -81,6 +88,7 @@ def revoke_key(api_key: str, api_url: str) -> None:
     resp = requests.delete(
         f"{api_url}/auth/keys/me",
         headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
 
@@ -152,12 +160,14 @@ def submit(
         resp = requests.post(
             url, headers={"X-API-Key": api_key, **CLIENT_FEATURES},
             files={"file": ("project.zip", bundle, "application/zip")}, data=data,
+            timeout=_UPLOAD_TIMEOUT,
         )
     else:
         with open(design_path, "rb") as f:
             resp = requests.post(
                 url, headers={"X-API-Key": api_key, **CLIENT_FEATURES},
                 files={"file": f}, data=data,
+                timeout=_UPLOAD_TIMEOUT,
             )
     resp.raise_for_status()
     return resp.json()["job_id"]
@@ -212,6 +222,7 @@ def reserve_local_build(
     resp = requests.post(
         f"{api_url}/builds/local",
         headers={"X-API-Key": api_key, "X-MRG-Client-Features": features},
+        timeout=_REQUEST_TIMEOUT,
     )
     _raise_api_error(resp)
     return resp.json()
@@ -227,6 +238,7 @@ def upload_bitstream(
             headers={"X-API-Key": api_key},
             files={"file": (os.path.basename(str(bitstream_path)), f)},
             data={"manifest": json.dumps(manifest)},
+            timeout=_UPLOAD_TIMEOUT,
         )
     _raise_api_error(resp)
     return resp.json()
@@ -295,7 +307,10 @@ def poll_job(
                     on_poll(job["status"])
                 return job
             if job["status"] in ("failed", "cancelled"):
-                logs_resp = requests.get(f"{url}/logs", headers=headers)
+                logs_resp = requests.get(
+                    f"{url}/logs", headers=headers,
+                    timeout=_REQUEST_TIMEOUT,
+                )
                 logs = _log_text(logs_resp) if logs_resp.ok else "no logs available"
                 raise RuntimeError(
                     f"Job {job_id!r} ended with status {job['status']!r}.\n{logs}"
@@ -324,6 +339,7 @@ def read(
         url,
         headers={"X-API-Key": api_key, "Content-Type": "application/json"},
         json={"op": 2, "address": address, "data": [], "count": count},
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     return _poll_run(resp.json()["job_id"], api_key, api_url)
@@ -349,6 +365,7 @@ def write(
             "count": 0,
             "fixed_address": fixed_address,
         },
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     _poll_run(resp.json()["job_id"], api_key, api_url)
@@ -356,21 +373,30 @@ def write(
 
 def list_sessions(api_key: str, api_url: str) -> list[dict]:
     """Your live sessions (usually zero or one), newest first."""
-    resp = requests.get(f"{api_url}/sessions", headers={"X-API-Key": api_key})
+    resp = requests.get(
+        f"{api_url}/sessions", headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
+    )
     resp.raise_for_status()
     return resp.json()
 
 
 def list_fpgas(api_key: str, api_url: str) -> list[dict]:
     """Every board, by id. Admins only (anyone else gets 410)."""
-    resp = requests.get(f"{api_url}/fpga", headers={"X-API-Key": api_key})
+    resp = requests.get(
+        f"{api_url}/fpga", headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
+    )
     resp.raise_for_status()
     return resp.json()
 
 
 def get_fpga(fpga_id: int, api_key: str, api_url: str) -> dict:
     """One board, by id. Admins only (anyone else gets 410)."""
-    resp = requests.get(f"{api_url}/fpga/{fpga_id}", headers={"X-API-Key": api_key})
+    resp = requests.get(
+        f"{api_url}/fpga/{fpga_id}", headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
+    )
     resp.raise_for_status()
     return resp.json()
 
@@ -428,6 +454,7 @@ def get_job(job_id: str, api_key: str, api_url: str) -> dict:
     resp = requests.get(
         f"{api_url}/jobs/{job_id}",
         headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     return resp.json()
@@ -446,6 +473,7 @@ def list_jobs(
     resp = requests.get(
         f"{api_url}/jobs", headers={"X-API-Key": api_key}, params=params,
         **({"timeout": timeout} if timeout is not None else {}),
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     return resp.json()
@@ -455,6 +483,7 @@ def get_logs(job_id: str, api_key: str, api_url: str) -> str:
     resp = requests.get(
         f"{api_url}/jobs/{job_id}/logs",
         headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     return _log_text(resp)
@@ -477,6 +506,7 @@ def cancel_job(job_id: str, api_key: str, api_url: str) -> None:
     resp = requests.delete(
         f"{api_url}/jobs/{job_id}",
         headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
 
@@ -489,7 +519,10 @@ def get_session(target: Target, api_key: str, api_url: str) -> dict:
     path = _target_path(target)
     if isinstance(target, int):
         path += "/session"
-    resp = requests.get(f"{api_url}{path}", headers={"X-API-Key": api_key})
+    resp = requests.get(
+        f"{api_url}{path}", headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
+    )
     resp.raise_for_status()
     return resp.json()
 
@@ -571,11 +604,11 @@ def _poll_run(job_id: str, api_key: str, api_url: str) -> list[int]:
     result_url = f"{status_url}/result"
     headers = {"X-API-Key": api_key}
     for _ in range(120):
-        resp = requests.get(status_url, headers=headers)
+        resp = requests.get(status_url, headers=headers, timeout=_REQUEST_TIMEOUT)
         resp.raise_for_status()
         status = resp.json()["status"]
         if status == "complete":
-            resp = requests.get(result_url, headers=headers)
+            resp = requests.get(result_url, headers=headers, timeout=_REQUEST_TIMEOUT)
             resp.raise_for_status()
             result = resp.json()
             if result.get("ok"):

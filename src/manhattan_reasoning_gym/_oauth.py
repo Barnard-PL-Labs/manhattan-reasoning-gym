@@ -17,6 +17,9 @@ import time
 
 import requests
 
+# requests has no default timeout; never let a dead connection block sign-in.
+_REQUEST_TIMEOUT = 30.0
+
 _DEVICE_CODE_URL = "https://github.com/login/device/code"
 _TOKEN_URL = "https://github.com/login/oauth/access_token"
 
@@ -51,6 +54,7 @@ def device_flow_token(
         _DEVICE_CODE_URL,
         data={"client_id": client_id, "scope": scope},
         headers={"Accept": "application/json"},
+        timeout=_REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     data = resp.json()
@@ -79,6 +83,7 @@ def device_flow_token(
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
             },
             headers={"Accept": "application/json"},
+            timeout=_REQUEST_TIMEOUT,
         )
         resp.raise_for_status()
         body = resp.json()

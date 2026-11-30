@@ -88,7 +88,7 @@ class _Resp:
 def test_reserve_local_build_posts_with_key(monkeypatch):
     seen = {}
 
-    def fake_post(url, headers):
+    def fake_post(url, headers, timeout):
         seen.update(url=url, headers=headers)
         return _Resp(201, {"job_id": "j1", "slot_id": 3})
 
@@ -104,7 +104,7 @@ def test_reserve_local_build_posts_with_key(monkeypatch):
 def test_reserve_maps_server_error_codes(monkeypatch):
     body = {"detail": {"error": "build_in_flight", "message": "busy"}}
     monkeypatch.setattr(
-        _client.requests, "post", lambda url, headers: _Resp(402, body)
+        _client.requests, "post", lambda url, headers, timeout: _Resp(402, body)
     )
     with pytest.raises(_client.LocalBuildAPIError) as info:
         _client.reserve_local_build("key", "https://api.example")
@@ -116,7 +116,7 @@ def test_upload_bitstream_sends_file_and_manifest(monkeypatch, tmp_path):
     bit.write_bytes(BIT)
     seen = {}
 
-    def fake_put(url, headers, files, data):
+    def fake_put(url, headers, files, data, timeout):
         seen.update(url=url, name=files["file"][0], content=files["file"][1].read())
         seen["manifest"] = json.loads(data["manifest"])
         return _Resp(202, {"job_id": "j1", "fpga_id": None, "status": "queued"})
@@ -509,7 +509,7 @@ def test_patch_script_checks_presence_by_diff_not_exit_code():
 def test_reserve_advertises_flash_identity(monkeypatch):
     seen = {}
 
-    def fake_post(url, headers):
+    def fake_post(url, headers, timeout):
         seen.update(headers=headers)
         return _Resp(201, {"job_id": "j1"})
 

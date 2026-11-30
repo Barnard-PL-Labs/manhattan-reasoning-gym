@@ -21,7 +21,7 @@ def test_submit_omits_top_when_not_given(monkeypatch, tmp_path):
     design.write_text("# design\n")
     seen = {}
 
-    def fake_post(url, headers, files, data):
+    def fake_post(url, headers, files, data, timeout):
         seen["data"] = data
         return _FakeResponse()
 
@@ -35,7 +35,7 @@ def test_submit_includes_top_when_given(monkeypatch, tmp_path):
     design.write_text("module m; endmodule\n")
     seen = {}
 
-    def fake_post(url, headers, files, data):
+    def fake_post(url, headers, files, data, timeout):
         seen["data"] = data
         return _FakeResponse()
 
@@ -49,7 +49,7 @@ def test_submit_combines_top_with_other_fields(monkeypatch, tmp_path):
     design.write_text("module m; endmodule\n")
     seen = {}
 
-    def fake_post(url, headers, files, data):
+    def fake_post(url, headers, files, data, timeout):
         seen["data"] = data
         return _FakeResponse()
 
@@ -66,7 +66,7 @@ def test_submit_sends_command_and_project(monkeypatch, tmp_path):
     design.write_text("# design\n")
     seen = {}
 
-    def fake_post(url, headers, files, data):
+    def fake_post(url, headers, files, data, timeout):
         seen["data"] = data
         return _FakeResponse()
 
@@ -81,7 +81,7 @@ def test_submit_caps_command_and_project(monkeypatch, tmp_path):
     design.write_text("# design\n")
     seen = {}
 
-    def fake_post(url, headers, files, data):
+    def fake_post(url, headers, files, data, timeout):
         seen["data"] = data
         return _FakeResponse()
 
@@ -151,7 +151,7 @@ def test_submit_sends_the_solve_cycle_counter_only_when_asked(monkeypatch, tmp_p
     design.write_text("# design\n")
     seen = []
 
-    def fake_post(url, headers, files, data):
+    def fake_post(url, headers, files, data, timeout):
         seen.append(data)
         return _FakeResponse()
 
@@ -160,3 +160,46 @@ def test_submit_sends_the_solve_cycle_counter_only_when_asked(monkeypatch, tmp_p
     _client.submit(str(design), "key", "https://api.example", solve_cycle_counter=True)
     assert seen[0] is None
     assert seen[1] == {"solve_cycle_counter": "true"}
+
+
+_HTTP_METHODS = {"get", "post", "put", "delete", "patch", "head", "request"}
+
+
+def test_every_request_has_a_timeout():
+    """`requests` waits forever by default, so a silently dropped connection would hang
+    the caller (a competition run froze on a board read this way). Every requests call
+    in the SDK must pass timeout=."""
+    import ast
+    from pathlib import Path
+
+    pkg = Path(_client.__file__).parent
+    missing = []
+    for path in sorted(pkg.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "requests"
+                and node.func.attr in _HTTP_METHODS
+                and not any(k.arg == "timeout" for k in node.keywords)
+            ):
+                missing.append(f"{path.name}:{node.lineno}")
+    assert missing == []
+
+
+def test_board_read_times_out_instead_of_hanging(monkeypatch):
+    seen = {}
+
+    def fake_post(url, headers, json, timeout):
+        seen["timeout"] = timeout
+        raise _client.requests.exceptions.ReadTimeout("no answer")
+
+    monkeypatch.setattr(_client.requests, "post", fake_post)
+    try:
+        _client.read(1, "key", 0, 1, "https://api.example")
+    except _client.requests.exceptions.Timeout:
+        pass
+    else:
+        raise AssertionError("expected a timeout")
+    assert seen["timeout"] == _client._REQUEST_TIMEOUT

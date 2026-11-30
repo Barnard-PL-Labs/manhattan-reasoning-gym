@@ -48,7 +48,7 @@ def test_success_returns_token_and_prompts(monkeypatch):
 def test_default_scope_is_least_privilege(monkeypatch):
     calls = []
 
-    def fake_post(url, data=None, headers=None):
+    def fake_post(url, data=None, headers=None, timeout=None):
         calls.append((url, data))
         return _Resp(_DEVICE if "device/code" in url else {"access_token": "gho_x"})
 

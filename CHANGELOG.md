@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1
+
+### Fixed
+
+- Every HTTP request now has a timeout (30 s; uploads connect in 10 s and may
+  take 5 min between bytes). Before, board reads and writes, build submission,
+  status, sessions, sign-in and several other calls could wait forever if a
+  connection died silently (a Wi-Fi drop, a proxy reset), freezing the caller.
+  A stalled request now raises `requests.Timeout`, which callers can retry.
+
 ## 0.5.0
 
 ### Added

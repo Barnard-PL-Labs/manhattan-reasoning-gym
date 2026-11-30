@@ -73,7 +73,7 @@ def test_builds_tell_the_server_this_client_uses_sessions(monkeypatch, tmp_path)
         def json(self):
             return {"job_id": "job"}
 
-    def fake_post(url, headers, files, data):
+    def fake_post(url, headers, files, data, timeout):
         seen["headers"] = headers
         return _Resp()
 
@@ -117,7 +117,7 @@ def test_submit_sends_timing_target_form_field(monkeypatch, tmp_path):
         def json(self):
             return {"job_id": "job"}
 
-    def fake_post(url, headers, files, data):
+    def fake_post(url, headers, files, data, timeout):
         seen["data"] = data
         return _Resp()
 

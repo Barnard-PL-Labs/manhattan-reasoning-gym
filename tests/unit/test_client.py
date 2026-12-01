@@ -5,6 +5,8 @@ No network is used -- requests.post is faked to capture what would be sent.
 
 from __future__ import annotations
 
+import pytest
+
 from manhattan_reasoning_gym import _client
 
 
@@ -203,3 +205,25 @@ def test_board_read_times_out_instead_of_hanging(monkeypatch):
     else:
         raise AssertionError("expected a timeout")
     assert seen["timeout"] == _client._REQUEST_TIMEOUT
+
+
+@pytest.mark.parametrize("given", [None, 3])
+def test_list_jobs_sends_one_timeout(monkeypatch, given):
+    """`mrg status` passes its own timeout; the default must not be sent beside it."""
+    sent = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return []
+
+    def get(url, **kwargs):
+        sent.append(kwargs["timeout"])
+        return Response()
+
+    monkeypatch.setattr(_client.requests, "get", get)
+    kw = {} if given is None else {"timeout": given}
+    assert _client.list_jobs("k", "https://example.invalid", **kw) == []
+    assert sent == [_client._REQUEST_TIMEOUT if given is None else given]

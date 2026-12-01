@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2
+
+### Fixed
+
+- `mrg status` failed with `TypeError: ... got multiple values for keyword
+  argument 'timeout'` while listing active builds, and so did any call to
+  `list_jobs` with a `timeout` (broken in 0.5.1).
+
 ## 0.5.1
 
 ### Fixed

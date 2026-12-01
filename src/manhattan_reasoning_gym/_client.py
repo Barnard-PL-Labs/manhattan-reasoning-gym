@@ -472,8 +472,7 @@ def list_jobs(
     params = {"status": status} if status else None
     resp = requests.get(
         f"{api_url}/jobs", headers={"X-API-Key": api_key}, params=params,
-        **({"timeout": timeout} if timeout is not None else {}),
-        timeout=_REQUEST_TIMEOUT,
+        timeout=_REQUEST_TIMEOUT if timeout is None else timeout,
     )
     resp.raise_for_status()
     return resp.json()

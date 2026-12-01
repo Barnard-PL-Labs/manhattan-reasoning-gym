@@ -21,7 +21,10 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
+from .._docker import SANDBOX_IMAGE
+
+#: The sandbox image, pinned by digest per SDK release (``_docker.SANDBOX_IMAGE``).
+DEFAULT_IMAGE = SANDBOX_IMAGE
 
 
 @dataclass

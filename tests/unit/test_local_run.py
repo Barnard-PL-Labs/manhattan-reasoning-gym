@@ -19,6 +19,12 @@ import pytest
 from manhattan_reasoning_gym import _app, _client, _local_bitstream
 from manhattan_reasoning_gym._local_build import SandboxUnavailableError
 
+#: The image this SDK release pins (the cloud build's, by digest).
+PINNED_IMAGE = (
+    "ghcr.io/manhattanreasoning/mrg-sandbox@"
+    "sha256:6ecaf8ad1b02eabc37784590edfefca000c0c7de772e6c97c8b039e91d4ab843"
+)
+
 BIT = b"fake-bitstream" * 10
 
 
@@ -233,7 +239,7 @@ def test_missing_image_points_at_the_public_image(monkeypatch, tmp_path):
     _fake_docker(monkeypatch, digest="", pull_rc=1)
     with pytest.raises(SandboxUnavailableError, match="pull denied") as exc:
         _local_bitstream.build_bitstream(design, slot_id=0, out_dir=tmp_path)
-    assert "ghcr.io/manhattanreasoning/mrg-sandbox:latest" in str(exc.value)
+    assert PINNED_IMAGE in str(exc.value)
 
 
 def test_the_default_image_is_the_public_one_pulled_for_amd64(monkeypatch, tmp_path):
@@ -243,7 +249,7 @@ def test_the_default_image_is_the_public_one_pulled_for_amd64(monkeypatch, tmp_p
     calls = _fake_docker(monkeypatch)
     _local_bitstream.build_bitstream(design, out_dir=tmp_path / "out")
     pull = next(c for c in calls if c[:2] == ["docker", "pull"])
-    assert pull[-1] == "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
+    assert pull[-1] == PINNED_IMAGE
     assert pull[pull.index("--platform") + 1] == "linux/amd64"
 
 

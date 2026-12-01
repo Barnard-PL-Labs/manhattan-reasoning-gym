@@ -45,6 +45,26 @@ class NoPlatformVariantError(RuntimeError):
 #: toolchain binaries, so its results match a cloud build's.
 CLOUD_PLATFORM = "linux/amd64"
 
+#: The build/sandbox image this SDK release runs, pinned by digest so a local
+#: build can't silently drift from the cloud's toolchain when the image's
+#: ``latest`` moves. It is the image the cloud build pins
+#: (Manhattan-Reasoning-Cloud ``infra/fargate/Dockerfile`` ``SANDBOX_TAG`` /
+#: ``SANDBOX_DIGEST``): mrg-sandbox commit ``SANDBOX_IMAGE_TAG``, multi-arch
+#: index ``SANDBOX_IMAGE_DIGEST`` (linux/amd64 and linux/arm64). Bump all three
+#: together, per SDK release, when the cloud moves to a new image:
+#:   docker buildx imagetools inspect \
+#:     ghcr.io/manhattanreasoning/mrg-sandbox:<12-char-sha> | awk '/^Digest:/{print $2}'
+#: ``$MRG_LOCAL_BUILD_IMAGE`` (``mrg run --local``), ``$MRG_SANDBOX_IMAGE``
+#: (``mrg synth``/``pnr``) and ``SandboxProfile(image=...)`` override it.
+#: The reference is ``repo@digest`` (no tag): every Docker version resolves
+#: that form, pulling by digest and inspecting by it.
+SANDBOX_IMAGE_REPO = "ghcr.io/manhattanreasoning/mrg-sandbox"
+SANDBOX_IMAGE_TAG = "1d5e78d5346b"
+SANDBOX_IMAGE_DIGEST = (
+    "sha256:6ecaf8ad1b02eabc37784590edfefca000c0c7de772e6c97c8b039e91d4ab843"
+)
+SANDBOX_IMAGE = f"{SANDBOX_IMAGE_REPO}@{SANDBOX_IMAGE_DIGEST}"
+
 
 def _norm_arch(arch: str) -> str:
     arch = arch.strip().lower()
@@ -64,6 +84,29 @@ def daemon_arch() -> str | None:
     if proc.returncode != 0 or not arch or not re.fullmatch(r"[\w/]+", arch):
         return None
     return _norm_arch(arch)
+
+
+def memory_mb() -> int | None:
+    """Memory the Docker daemon's machine has, in MB (``docker info``
+    ``MemTotal``): on macOS and Windows that is the Docker VM, not the host.
+    None if Docker can't say."""
+    try:
+        proc = subprocess.run(
+            ["docker", "info", "--format", "{{.MemTotal}}"],
+            capture_output=True, text=True,
+        )
+    except OSError:
+        return None
+    return _mem_total_mb(proc.stdout) if proc.returncode == 0 else None
+
+
+def _mem_total_mb(raw: str | None) -> int | None:
+    """``docker info``'s ``MemTotal`` (bytes) in MB; None unless it is a
+    positive whole number."""
+    raw = (raw or "").strip()
+    if not raw.isdigit() or int(raw) <= 0:
+        return None
+    return int(raw) // (1024 * 1024)
 
 
 def _inspect_arch(image: str, platform: str | None = None) -> str | None:

@@ -4,6 +4,9 @@
 
 ### Added
 
+- README: one table of every environment variable the SDK reads, including
+  the previously undocumented `MRG_POLL_TIMEOUT`, `MRG_SYS_CLK_FREQ`,
+  `MRG_TIMING_TARGET_MHZ`, `MRG_GITHUB_CLIENT_ID` and `MRG_WORKSPACE`.
 - Local builds say when they pull the build image: which image, its
   compressed size (about 1.7 GB for the sandbox image) and a live layer count,
   instead of a silent wait of a minute or more. Nothing is printed when the
@@ -34,8 +37,8 @@
 - `mrg run --local --build-dir DIR`, `$MRG_BUILD_DIR` and
   `App(..., build_dir=DIR)` choose where a local build's output goes.
 - Local builds have no gateware time limit by default (the image's own
-  default is the cloud's 30 minutes, which large designs under emulation
-  exceeded). `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT`
+  default is 30 minutes, which large designs under emulation exceeded; the
+  cloud allows 90). `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT`
   and `App(..., build_timeout=SECONDS)` set one; a build that hits it says so
   and names these options.
 
@@ -57,6 +60,29 @@
   directory instead of a temporary folder, replacing the previous build's
   files there, and prints the bitstream and folder paths when the build
   finishes.
+- Local builds are no longer stricter than the cloud. `mrg run --local` now
+  also lifts the time limit on the three stages before the gateware stage
+  (the image's default was 600 s each; the cloud allows 1800 s), and gives
+  place-and-route the cloud's memory ceiling, 26624 MB, capped at the memory
+  Docker has (the image's default was 8192 MB). `$MRG_BUILD_MAX_MEMORY_MB`
+  sets another ceiling. Local builds have no time limit unless you set one;
+  cloud builds keep the cloud's limits.
+- The build/sandbox image is pinned by digest per SDK release instead of
+  following `mrg-sandbox:latest`: the default is the image the cloud build
+  pins (`ghcr.io/manhattanreasoning/mrg-sandbox@sha256:6ecaf8ad…`, commit
+  `1d5e78d5346b`), for `mrg run --local`, `mrg synth`/`pnr` and
+  `mrg.Sandbox`. `$MRG_LOCAL_BUILD_IMAGE`, `$MRG_SANDBOX_IMAGE` and
+  `SandboxProfile(image=...)` still choose another (`...:latest` included).
+- A cloud build waits as long as the server says: when the submit or job
+  response carries `poll_deadline_s`, it replaces the 4 h default poll
+  timeout. A timeout you set (`App(poll_timeout=...)`, `$MRG_POLL_TIMEOUT`)
+  still wins. `_client.submit` returns the job id as a `str` subclass that
+  carries the deadline.
+
+### Fixed
+
+- Comments and docs that gave the cloud's build limits wrongly (it allows
+  90 minutes for the gateware stage, not 30).
 
 ## 0.5.2
 

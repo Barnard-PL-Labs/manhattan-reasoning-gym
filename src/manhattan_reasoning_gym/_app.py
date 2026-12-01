@@ -145,8 +145,8 @@ class App:
     already hold without rebuilding (``mrg run --no-program`` finds it for
     you; ``mrg status`` lists your sessions). ``fpga_id=`` is no longer used.
 
-    The bitstream is built on this machine when Docker is usable and the
-    design is one file, else in the cloud (one printed line says why).
+    The bitstream is built on this machine when Docker is usable, else in
+    the cloud (one printed line says why).
     ``local=True`` always builds here (or fails), ``local=False`` always in
     the cloud; ``$MRG_BUILD`` (``local``/``cloud``/``auto``) sets the default.
 
@@ -236,8 +236,8 @@ class App:
         # --local`): build in the pinned image, upload, then the server
         # flashes it exactly like a cloud build. False: on the build server
         # (`mrg run --cloud`). None (default): $MRG_BUILD (local, cloud,
-        # auto), else auto -- local when Docker is usable and the design is
-        # one file, else the cloud with a one-line note. See _build_choice.
+        # auto), else auto -- local when Docker is usable, else the cloud
+        # with a one-line note. See _build_choice.
         self.local = local
         self.design = design
         self.sources = None if sources is None else list(sources)
@@ -284,6 +284,7 @@ class App:
         )
         self._entrypoint: Callable | None = None
         self._platform: str | None = None  # resolved by _program_local()
+        self._bundle: bytes | None = None  # likewise: multi-file source bundle
         self._programmed = session is not None
         self._connection: _transport.Transport | None = None
         _registry.append(self)
@@ -369,10 +370,7 @@ class App:
         and wait for the board, and return True. False: build in the cloud."""
         from . import _build_choice
 
-        choice = _build_choice.choose(
-            self.local, design=self.design, sources=self.sources,
-            include_dir=self.include_dir,
-        )
+        choice = _build_choice.choose(self.local)
         for note in choice.notes:
             print(f"[{self.name}] {note}", flush=True)
         return choice.local and self._program_local(auto=choice.auto)
@@ -395,17 +393,23 @@ class App:
         Any failure after the job exists cancels it, so a reserved slot goes
         straight back to the pool.
 
+        A multi-file design (``sources``, ``include_dir`` or discovered
+        dependencies) is built from the same source bundle a cloud build
+        uploads, so it builds the same files, wherever they live.
+
         ``auto`` (the build mode wasn't chosen): if the build image can't be
-        had (say, offline with no copy here), say so and return False so the
+        had (say, offline with no copy here) or can't build a source bundle
+        (an older ``$MRG_LOCAL_BUILD_IMAGE``), say so and return False so the
         caller builds in the cloud. Returns True once the board is flashed.
         """
-        if self.sources or self.include_dir is not None:
-            raise ValueError(
-                "mrg run --local builds a single design file; "
-                "sources/include_dir are not supported yet"
-            )
         from . import _docker, _local_bitstream
         from ._local_build import SandboxUnavailableError
+        from ._project import source_bundle
+
+        # None for a single file (built from the design folder as before).
+        self._bundle = source_bundle(
+            self.design, self.sources, self.include_dir, single_file_raw=True
+        )
 
         # The image may lack this machine's platform (a custom amd64-only
         # $MRG_LOCAL_BUILD_IMAGE): the native default then falls back to one
@@ -434,6 +438,20 @@ class App:
             print(
                 f"[{self.name}] {exc} Building in the cloud instead.", flush=True
             )
+            return False
+        if self._bundle is not None and not _local_bitstream.supports_bundles(
+            image, self._platform
+        ):
+            why = (
+                "this local build image can't build multi-file designs "
+                "(it predates source bundles)"
+            )
+            if not auto:
+                raise _local_bitstream.LocalBuildError(
+                    f"{why}. Use the image this SDK pins (unset "
+                    "$MRG_LOCAL_BUILD_IMAGE), or build in the cloud (--cloud)."
+                )
+            print(f"[{self.name}] {why}: building in the cloud.", flush=True)
             return False
         placeholder = _local_bitstream.identity_placeholder(image, self._platform)
         if placeholder is None:
@@ -469,6 +487,7 @@ class App:
             solve_cycle_counter=self.solve_cycle_counter,
             build_timeout=self.build_timeout,
             platform=self._platform,
+            bundle=self._bundle,
         )
         if built.summary:
             print(f"[{self.name}] {built.summary}", flush=True)

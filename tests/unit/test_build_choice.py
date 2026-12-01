@@ -36,8 +36,8 @@ def design(tmp_path):
     return str(path)
 
 
-def _choose(local=None, design="d.py", probe=lambda: OK, **kw):
-    return _build_choice.choose(local, design=design, probe=probe, **kw)
+def _choose(local=None, design=None, probe=lambda: OK):
+    return _build_choice.choose(local, probe=probe)
 
 
 # --- explicit choice and precedence -------------------------------------------
@@ -75,8 +75,6 @@ def test_explicit_local_never_falls_back(design):
     no_docker = _build_choice.DockerProbe(False, "Docker not found")
     choice = _choose(True, design, probe=lambda: no_docker)
     assert (choice.local, choice.auto) == (True, False)
-    # Multi-file too: --local keeps today's behaviour (and error).
-    assert _choose(True, design, sources=["a.v"]).local is True
 
 
 def test_explicit_local_warns_about_low_memory(monkeypatch, design):
@@ -116,38 +114,6 @@ def test_auto_without_docker_builds_in_the_cloud(design, reason, hint):
     (note,) = choice.notes
     assert note.startswith(f"{reason}: building in the cloud. {hint}")
     assert "MRG_BUILD=cloud" in note and "\n" not in note
-
-
-@pytest.mark.parametrize(
-    "kw", [{"sources": ["child.v"]}, {"include_dir": "support"}]
-)
-def test_auto_multi_file_builds_in_the_cloud(design, kw):
-    def probe():
-        raise AssertionError("no need to ask Docker")
-
-    choice = _choose(None, design, probe=probe, **kw)
-    assert choice.local is False
-    assert "several files" in choice.notes[0]
-
-
-def test_auto_discovered_dependencies_build_in_the_cloud(tmp_path):
-    (tmp_path / "child.v").write_text("module child(); endmodule\n")
-    top = tmp_path / "top.v"
-    top.write_text("module top(); child u(); endmodule\n")
-    choice = _choose(None, str(top))
-    assert choice.local is False
-    assert "uses 1 other file(s)" in choice.notes[0]
-
-
-def test_auto_sources_empty_is_one_file(design):
-    """sources=[] turns discovery off: a single file, so local is fine."""
-    assert _choose(None, design, sources=[]).local is True
-
-
-def test_auto_undiscoverable_design_is_left_to_the_cloud_path(tmp_path):
-    """A design discovery rejects goes to the cloud, which reports it."""
-    choice = _choose(None, str(tmp_path / "missing.py"))
-    assert choice.local is True  # discovery error -> not multi-file
 
 
 @pytest.mark.parametrize(("mb", "warns"), [(2048, True), (3500, True),
@@ -344,13 +310,20 @@ def test_explicit_local_unavailable_image_is_an_error(monkeypatch, app):
     assert "submit" not in events
 
 
-def test_auto_multi_file_app_submits_to_the_cloud(monkeypatch, capsys, app):
-    app.sources = ["child.v"]
+def test_auto_multi_file_app_builds_locally(monkeypatch, capsys, tmp_path):
+    """Multi-file designs build locally too, from the cloud's source bundle."""
+    (tmp_path / "child.v").write_text("module child(); endmodule\n")
+    top = tmp_path / "top.v"
+    top.write_text("module top(); child u(); endmodule\n")
+    app = _app.App("t", design=str(top), api_key="key")
     events = []
-    _cloud(monkeypatch, events)
-    monkeypatch.setattr(
-        _build_choice, "probe_docker", lambda: pytest.fail("probed")
-    )
-    app._program()
-    assert events[0] == "submit"
-    assert "several files" in capsys.readouterr().out
+    try:
+        _cloud(monkeypatch, events)
+        _local(monkeypatch, events)
+        monkeypatch.setattr(_local_bitstream, "supports_bundles", lambda i, p: True)
+        app._program()
+    finally:
+        _app._registry.remove(app)
+    assert events == ["resolve_image", ("built", "sha256:img")]
+    assert app._bundle[:2] == b"PK"
+    assert capsys.readouterr().out == ""

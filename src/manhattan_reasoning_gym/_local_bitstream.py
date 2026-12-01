@@ -354,6 +354,36 @@ def parse_identity_hex(text: str) -> list[int]:
     return words
 
 
+#: Where a multi-file build's source bundle goes in ``out_dir``.
+BUNDLE_NAME = "project.zip"
+
+# Runs inside the image: exit 0 if its pipeline builds .zip source bundles
+# (compiler/project.py, added with bundle support to export_design).
+_BUNDLE_PROBE = (
+    "try:\n"
+    "    from cloud_fpga_firmware.compiler.project import unpack_project\n"
+    "except ImportError:\n"
+    "    from cloud_fpga_orchestrator.compiler.project import unpack_project\n"
+)
+
+
+def supports_bundles(image: str, platform: str | None = None) -> bool:
+    """True if ``image``'s pipeline builds multi-file source bundles.
+
+    ``image`` is a digest from ``resolve_image``. One short container run,
+    made only for a multi-file design.
+    """
+    proc = subprocess.run(
+        [
+            "docker", "run", "--rm",
+            "--platform", _docker.build_platform(platform), "--network=none",
+            "--entrypoint", "/bin/sh", image, "-c", _LAUNCH, _BUNDLE_PROBE,
+        ],
+        capture_output=True, text=True,
+    )
+    return proc.returncode == 0
+
+
 def identity_placeholder(
     image: str, platform: str | None = None
 ) -> list[int] | None:
@@ -499,8 +529,15 @@ def build_bitstream(
     build_timeout: int | None = None,
     platform: str | None = None,
     max_memory_mb: int | None = None,
+    bundle: bytes | None = None,
 ) -> LocalBitstream:
     """Build ``design`` into ``out_dir``.
+
+    ``bundle`` is a multi-file design's source bundle
+    (``_project.source_bundle``, the zip a cloud build uploads). It is written
+    to ``out_dir/project.zip`` and the pipeline builds that instead of
+    ``design`` (``supports_bundles`` says whether the image can); ``design``
+    still names the project for the manifest's git revision.
 
     ``build_timeout`` caps the gateware stage (yosys + nextpnr), in seconds
     (the image's ``BUILD_TIMEOUT_SECONDS``). None or 0 means no limit. The
@@ -547,6 +584,10 @@ def build_bitstream(
     if max_memory_mb is not None and max_memory_mb <= 0:
         raise ValueError(f"max_memory_mb must be positive, got {max_memory_mb}")
     memory = max_memory_mb or local_max_memory_mb()
+    source = f"/design/{design.name}"
+    if bundle is not None:
+        (out_dir / BUNDLE_NAME).write_bytes(bundle)
+        source = f"/output/{BUNDLE_NAME}"
 
     cmd = [
         "docker", "run", "--rm", "--platform", platform, "--network=none",
@@ -558,7 +599,7 @@ def build_bitstream(
         "-v", f"{design.parent}:/design:ro",
         "-v", f"{out_dir}:/output",
         digest, "-c", _LAUNCH, _BUILD_SCRIPT,
-        f"/design/{design.name}", "" if slot_id is None else str(slot_id),
+        source, "" if slot_id is None else str(slot_id),
         str(clk), str(timing_target_mhz or ""), top or "",
         *(["1"] if solve_cycle_counter else []),
     ]
@@ -611,7 +652,7 @@ def build_bitstream(
 _OUTPUT_GLOBS = (
     "design.bit", "design.slot*.bit", "manifest.json", "manifest.slot*.json",
     "build.log", "litex.log", "stage_timeline.jsonl", "result.json",
-    "identity_placeholder.hex", "identity_*.hex",
+    "identity_placeholder.hex", "identity_*.hex", "project.zip",
 )
 
 

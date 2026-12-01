@@ -239,8 +239,8 @@ gets a new one.
 ### Where the bitstream is built: local by default
 
 `mrg run` builds the bitstream on your machine and uses the cloud only to
-flash and run it, whenever it can: Docker is usable and the design is a single
-file. Otherwise it builds in the cloud, as before, and prints one line saying
+flash and run it whenever Docker is usable, for single- and multi-file
+designs alike. Otherwise it builds in the cloud, as before, and prints one line saying
 why, for example:
 
 ```
@@ -249,7 +249,7 @@ why, for example:
 
 | Choice | Builds |
 |---|---|
-| nothing (auto) | locally if Docker answers and the design is one file, else in the cloud |
+| nothing (auto) | locally if Docker answers, else in the cloud |
 | `mrg run --local`, `App(..., local=True)` | locally, or fails with the reason |
 | `mrg run --cloud`, `App(..., local=False)` | in the cloud, without checking Docker |
 | `$MRG_BUILD=local\|cloud\|auto` | the default when neither the flag nor `local=` is given |
@@ -258,10 +258,17 @@ The flag or `local=` wins over `$MRG_BUILD`, which wins over auto. Auto's
 check is one `docker info` (it never pulls the image, prompts or waits on
 input), so services and CI without Docker keep building in the cloud. If the
 build image can't be pulled (offline, say) auto builds in the cloud too; an
-explicit `--local` fails instead. A multi-file design (one that `--source`,
-`--include-dir`, or discovery finds more files for) builds in the cloud in
-auto mode, since local builds take a single file. When auto picks a local
-build and the image isn't here yet, one line says the first build downloads
+explicit `--local` fails instead.
+
+A multi-file design (one that `--source`, `--include-dir`, or discovery finds
+more files for) is built locally from the same source bundle the cloud would
+receive, so it builds exactly the files a cloud build would, including ones
+outside the design's folder (`include_dir=".."`). The bundle is kept as
+`project.zip` in the build folder. Only a build image too old to build
+bundles (a custom `$MRG_LOCAL_BUILD_IMAGE`) sends a multi-file design to the
+cloud in auto mode, with a one-line note; `--local` then fails.
+
+When auto picks a local build and the image isn't here yet, one line says the first build downloads
 it, then the pull shows its progress. If Docker has under 4 GB of memory
 (`docker info` MemTotal), the build still runs locally but prints a warning
 naming the setting to raise.
@@ -368,8 +375,8 @@ In Python, `mrg.cloud.App(...)` builds the same way (auto by default);
   Desktop's settings for large designs). A ceiling above what Docker has could
   never be reached: the kernel would kill the build first, with no log saying
   why. Set `$MRG_BUILD_MAX_MEMORY_MB` to choose another.
-- Single design file only (`--include-dir` / `--source` are not supported
-  yet); auto mode builds such designs in the cloud.
+- Multi-file designs build from the cloud's source bundle (see above), with
+  the same limits ([Multi-file cloud designs](#multi-file-designs)).
 
 ## Authentication (cloud only)
 
@@ -415,7 +422,7 @@ the variable.
 | `MRG_SYS_CLK_FREQ` | SoC compute clock in Hz (`App(sys_clk_freq=...)`, `--sys-clk`) | 50000000 |
 | `MRG_TIMING_TARGET_MHZ` | Place-and-route timing target in MHz (`App(timing_target_mhz=...)`, `--timing-target-mhz`) | the sys clock |
 | `MRG_SOLVE_CYCLE_COUNTER` | `1` builds the SoC with the solve-cycle counter (`App(solve_cycle_counter=...)`, `--solve-cycle-counter`) | off |
-| `MRG_BUILD` | Where `mrg run` builds: `local`, `cloud` or `auto` (`App(local=...)`, `--local`/`--cloud`) | `auto`: local when Docker is usable and the design is one file, else cloud |
+| `MRG_BUILD` | Where `mrg run` builds: `local`, `cloud` or `auto` (`App(local=...)`, `--local`/`--cloud`) | `auto`: local when Docker is usable, else cloud |
 | `MRG_BUILD_PLATFORM` | Docker platform for local builds, e.g. `linux/amd64` (`--platform`) | this machine's native platform |
 | `MRG_LOCAL_BUILD_IMAGE` | Image `mrg run --local` builds in | the pinned `mrg-sandbox@sha256:6ecaf8ad…` |
 | `MRG_SANDBOX_IMAGE` | Image `mrg synth`/`mrg pnr` run in | the pinned `mrg-sandbox@sha256:6ecaf8ad…` |
@@ -474,7 +481,7 @@ ruff check . && pytest -q
 
 MIT — see [LICENSE](https://github.com/ManhattanReasoning/manhattan-reasoning-sdk/blob/main/LICENSE).
 
-### Multi-file cloud designs
+### Multi-file designs
 
 Provide the top-level design file. The SDK automatically finds local Python
 imports, Verilog module instances, literal `include` headers, and literal
@@ -532,7 +539,9 @@ compressed and 16 MiB expanded including metadata. Discovery scans at most
 4096 directory entries and 16 MiB of source text; choose a smaller directory
 or an explicit list if necessary. A design without local dependencies keeps
 the single-file upload format. This requires the matching cloud API/build-image
-update; local `mrg synth`/`mrg pnr` remain single-file commands.
+update. `mrg run` builds the same bundle locally (see
+[Where the bitstream is built](#where-the-bitstream-is-built-local-by-default));
+`mrg synth`/`mrg pnr` remain single-file commands.
 See [the example](examples/multi_file/README.md).
 
 ### What the dashboard shows about a build

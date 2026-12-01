@@ -3,10 +3,11 @@
 ``App(local=...)`` / ``mrg run --local|--cloud`` choose; without a choice,
 ``$MRG_BUILD`` (``local``, ``cloud`` or ``auto``); without that, auto:
 
-- build locally when Docker answers and the design is one file (what a local
-  build supports);
+- build locally when Docker answers (single- and multi-file designs alike:
+  a multi-file design goes into the same source bundle a cloud build gets);
 - otherwise build in the cloud, with one line saying why and how to build
-  locally (or how to silence the line).
+  locally (or how to silence the line). ``App._program_local`` also falls
+  back when the build image can't be pulled or can't build a source bundle.
 
 Auto never pulls the build image or prompts: the check is one
 ``docker info`` call with a timeout, so a caller without Docker (a hosted
@@ -110,28 +111,7 @@ def memory_warning(memory_mb: int | None) -> str | None:
     )
 
 
-def _single_file(design: str, sources, include_dir) -> str | None:
-    """None if a local build can take the design; else why not."""
-    if sources or include_dir is not None:
-        return "the design has several files (sources/include_dir)"
-    if sources is not None:  # sources=[]: discovery off, one file by request
-        return None
-    from ._discovery import discover
-
-    try:
-        files = discover(design).files
-    except (OSError, ValueError):
-        # The cloud submit reports the same problem with its usual message.
-        return None
-    if len(files) > 1:
-        return f"the design uses {len(files) - 1} other file(s)"
-    return None
-
-
-def choose(
-    local: bool | None, *, design: str, sources=None, include_dir=None,
-    probe=probe_docker,
-) -> BuildChoice:
+def choose(local: bool | None, *, probe=probe_docker) -> BuildChoice:
     """Where to build: see the module docstring for the rules."""
     want = requested(local)
     if want is False:
@@ -140,12 +120,6 @@ def choose(
         mem = _docker.memory_mb()
         warn = memory_warning(mem)
         return BuildChoice(local=True, auto=False, notes=(warn,) if warn else ())
-    why = _single_file(design, sources, include_dir)
-    if why:
-        return BuildChoice(local=False, auto=True, notes=(
-            f"{why}, which local builds don't support yet: building in the "
-            f"cloud ({_SILENCE}).",
-        ))
     docker = probe()
     if not docker.usable:
         hint = (

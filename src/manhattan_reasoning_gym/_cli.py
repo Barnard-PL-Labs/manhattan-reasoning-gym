@@ -929,7 +929,7 @@ def main() -> None:
                             "pinned build image) and upload it; fail if that "
                             "can't be done. Default: $MRG_BUILD "
                             "(local|cloud|auto), else auto: local when Docker "
-                            "is usable and the design is one file, else cloud")
+                            "is usable, else cloud")
     where.add_argument("--cloud", action="store_const", const=False,
                        dest="local",
                        help="build the bitstream on the build server")

@@ -162,7 +162,9 @@ class App:
 
     ``peripherals=["mpu6050"]`` asks for a board with those peripherals
     wired to it (``mrg peripherals`` lists them and their pins). Without it
-    you get a board with none. If every board with them is busy, the build
+    you get a board with none, or, when no such board is free, one with
+    peripherals nobody is waiting for (``mrg status`` shows which). If every
+    board with them is busy, the build
     waits for one, like any build waits for a free board. Your design can't
     drive the peripheral's pins yet: that needs user GPIO, which is coming.
 
@@ -217,7 +219,8 @@ class App:
         self.name = name
         # Board peripherals the design needs, by name ('mrg peripherals'
         # lists them, with their pins): the board you get has all of them.
-        # Without any you get a board with none. `mrg run --peripheral` adds.
+        # Without any you get a plain board (or, if none is free, one with
+        # peripherals nobody is waiting for). `mrg run --peripheral` adds.
         self.peripherals = _peripheral_names(peripherals)
         # Docker platform a local build runs on. None takes
         # $MRG_BUILD_PLATFORM, else this machine's native one (no emulation;

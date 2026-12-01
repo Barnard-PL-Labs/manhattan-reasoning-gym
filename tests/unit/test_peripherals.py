@@ -208,3 +208,21 @@ def test_asking_for_standard_equipment_asks_for_nothing(server, design, monkeypa
     app._program()
     (_, kwargs), = server["posts"]
     assert kwargs["data"]["peripherals"] == "mpu6050"
+
+
+def test_mrg_status_shows_a_sessions_peripherals(monkeypatch, capsys):
+    sessions = [
+        {
+            "session_id": "abcdef12-0000-0000-0000-000000000000",
+            "state": "reserved",
+            "created_at": None,
+            "expires_at": "2026-12-01T12:00:00Z",
+            "peripherals": ["mpu6050"],
+        }
+    ]
+    monkeypatch.setattr(_cli._client, "list_sessions", lambda key, url: sessions)
+    monkeypatch.setattr(_cli, "_print_server_version", lambda url: None)
+    monkeypatch.setattr(_cli, "_print_active_builds", lambda *a: None)
+    monkeypatch.setattr(sys, "argv", ["mrg", "status", "--api-key", "k"])
+    _cli.main()
+    assert "board has: mpu6050" in capsys.readouterr().out

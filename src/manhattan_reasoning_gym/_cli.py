@@ -407,6 +407,8 @@ def _print_session(d: dict, now: datetime) -> None:
     print(f"  {'state:':<14} {_fmt_state(d['state'])}")
     print(f"  {'held for:':<14} {_elapsed_since(d.get('created_at'), now)}")
     print(f"  {'expires at:':<14} {d.get('expires_at', '-')}")
+    if "peripherals" in d:
+        print(f"  {'peripherals:':<14} {', '.join(d['peripherals']) or '-'}")
     cj = d.get("current_job_id")
     print(f"  {'current job:':<14} {_c(cj, _DIM) if cj else _c('-', _DIM)}")
     if cj:
@@ -504,6 +506,8 @@ def cmd_status(args: argparse.Namespace) -> None:
             f"  {_short(d['session_id']):<10}  {_fmt_state(d['state']):<14}  "
             f"{held_for:<12}  {job_age:<12}  {_fmt_id(d.get('current_job_id'))}"
         )
+        if d.get("peripherals"):
+            print(_c(f"  {'':<10}  board has: {', '.join(d['peripherals'])}", _DIM))
     print()
     if api_key:
         _print_active_builds(api_key, api_url, now)
@@ -620,7 +624,8 @@ def cmd_peripherals(args: argparse.Namespace) -> None:
     print(
         "\n  Ask for one with App(..., peripherals=[\"NAME\"]) or "
         "'mrg run --peripheral NAME'.\n"
-        "  Without one you get a board that has none.\n"
+        "  Without one you get a board that has none, unless only boards "
+        "with peripherals are free.\n"
     )
 
 
@@ -1015,7 +1020,8 @@ def main() -> None:
                        default=None, metavar="NAME",
                        help="get a board with this peripheral wired to it "
                             "('mrg peripherals' lists them; repeatable). "
-                            "Without it you get a board with none")
+                            "Without it you get a board with none, or one "
+                            "with peripherals only when no other is free")
 
     # synth <design.py|design.v>  — local, no cloud
     synth_p = sub.add_parser(

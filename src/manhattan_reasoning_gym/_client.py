@@ -169,7 +169,7 @@ def submit(
     the count by. A server from before the counter ignores the field.
 
     ``peripherals`` (names from ``list_peripherals``) asks for a board that
-    has all of them; without it the server gives a board with none. A server
+    has all of them; without it the server prefers a board with none. A server
     from before peripherals would ignore the field, so ``App`` checks
     ``list_peripherals`` first.
     """

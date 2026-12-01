@@ -245,9 +245,11 @@ app = mrg.App("imu_test", design="design.py", peripherals=["mpu6050"])
 
 or `mrg run design_app.py --peripheral mpu6050`. You get a board with every
 peripheral you asked for. If you don't ask for any, you get a board with
-none, never one that has something plugged in. If every matching board is
-busy, the build waits for one. A name no board has is refused before
-anything is built.
+none when one is free. When none is, you may get a board with a peripheral
+that nobody is waiting for. `mrg status` shows a session's peripherals. If
+every matching board is busy, the build waits for one. A name no board has,
+or one whose boards are all out of service, is refused before anything is
+built.
 
 Asking for a peripheral only reserves the board. Your design can't drive the
 peripheral's pins yet: that needs user GPIO, which isn't available.

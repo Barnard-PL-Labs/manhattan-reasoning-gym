@@ -8,9 +8,11 @@
   --peripheral mpu6050` gets you a board with that peripheral wired to it,
   and `mrg peripherals` lists them with their pins and how many boards are
   free (`_client.list_peripherals`), plus the standard equipment every board
-  has (the LAN8720 Ethernet on J40, which needs no request). Without one you get a board with none.
-  A name no board has, or a server too old to honour the request, is refused
-  before anything is built. The design can't drive the pins yet (that needs
+  has (the LAN8720 Ethernet on J40, which needs no request). Without one you
+  get a plain board, or one with peripherals when no plain board is free and
+  nobody is waiting for them. `mrg status` shows a session's peripherals. A
+  name no board has (or whose boards are all out of service), or a server
+  too old to honour the request, is refused before anything is built. The design can't drive the pins yet (that needs
   user GPIO).
 
 - `App.abort()` cuts short a `read`/`write` blocked waiting for the board's

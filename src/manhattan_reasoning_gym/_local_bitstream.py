@@ -215,9 +215,7 @@ def _require_docker() -> None:
         )
 
 
-def _from_registry(image: str) -> bool:
-    """True for a registry reference (``host/name:tag``), not a local tag or id."""
-    return "/" in image and not image.startswith("sha256:")
+_from_registry = _docker.from_registry
 
 
 def _image_digest(
@@ -263,9 +261,9 @@ def resolve_image(
     return _image_digest(_image(), stream, platform)
 
 
-def emulation_note(platform: str | None = None) -> str | None:
-    """One line saying the build will be slow, if Docker emulates ``platform``."""
-    return _docker.emulation_note(_docker.build_platform(platform))
+def image_name() -> str:
+    """The local build image reference (``$MRG_LOCAL_BUILD_IMAGE`` or the default)."""
+    return _image()
 
 
 def _source_revision(design_dir: Path) -> str | None:

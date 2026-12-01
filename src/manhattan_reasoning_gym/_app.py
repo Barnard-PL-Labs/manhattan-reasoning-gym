@@ -379,10 +379,15 @@ class App:
             )
         from . import _docker, _local_bitstream
 
-        self._platform = _docker.build_platform(self.build_platform)
+        # The image may lack this machine's platform (a custom amd64-only
+        # $MRG_LOCAL_BUILD_IMAGE): the native default then falls back to one
+        # it has, and an explicit choice fails listing what it has.
+        self._platform, line = _docker.resolve_build_platform(
+            _local_bitstream.image_name(), self.build_platform
+        )
+        if line:
+            print(f"[{self.name}] {line}", flush=True)
         image = _local_bitstream.resolve_image(platform=self._platform)
-        if note := _local_bitstream.emulation_note(self._platform):
-            print(f"[{self.name}] {note}", flush=True)
         placeholder = _local_bitstream.identity_placeholder(image, self._platform)
         if placeholder is None:
             self._program_local_slot_first(image)

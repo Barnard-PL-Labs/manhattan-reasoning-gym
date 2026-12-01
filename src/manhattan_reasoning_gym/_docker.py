@@ -37,6 +37,10 @@ _LAYER_DONE = ("Pull complete", "Already exists", "Download complete")
 #: continues, so it only delays the first progress line).
 _SIZE_TIMEOUT = 10
 
+class NoPlatformVariantError(RuntimeError):
+    """The build image has no variant for the platform the user asked for."""
+
+
 #: The platform the cloud builds on. A local build on it uses the same
 #: toolchain binaries, so its results match a cloud build's.
 CLOUD_PLATFORM = "linux/amd64"
@@ -157,6 +161,89 @@ def image_present(image: str, platform: str | None = None) -> bool:
         return proc.returncode == 0 and bool((proc.stdout or "").strip())
     want = _norm_arch(platform.split("/")[1])
     return want in (_inspect_arch(image, platform), _inspect_arch(image))
+
+
+#: The platforms the SDK knows how to build on.
+KNOWN_PLATFORMS = ("linux/amd64", "linux/arm64")
+
+
+def from_registry(image: str) -> bool:
+    """True for a registry reference (``host/name:tag``), not a local tag or id."""
+    return "/" in image and not image.startswith("sha256:")
+
+
+def explicit_platform(override: str | None = None) -> bool:
+    """True when the user chose the platform (argument or ``$MRG_BUILD_PLATFORM``)."""
+    return bool((override or os.environ.get("MRG_BUILD_PLATFORM") or "").strip())
+
+
+def _registry_platforms(image: str) -> set[str] | None:
+    """Platforms the registry has for ``image``; None if it can't be asked."""
+    try:
+        proc = subprocess.run(
+            ["docker", "manifest", "inspect", "--verbose", image],
+            capture_output=True, text=True, timeout=_SIZE_TIMEOUT,
+        )
+        doc = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if doc is None:
+        return None
+    found = set()
+    for entry in doc if isinstance(doc, list) else [doc]:
+        plat = ((entry or {}).get("Descriptor") or {}).get("platform") or {}
+        os_name, arch = plat.get("os"), plat.get("architecture")
+        if os_name and arch and "unknown" not in (os_name, arch):
+            found.add(f"{os_name}/{_norm_arch(arch)}")
+    return found
+
+
+def image_platforms(image: str) -> list[str] | None:
+    """The platforms ``image`` can run as: copies here plus, for a registry
+    image, what the registry offers. None if neither can be found out."""
+    found = {p for p in KNOWN_PLATFORMS if image_present(image, p)}
+    remote = _registry_platforms(image) if from_registry(image) else None
+    if remote:
+        found |= remote
+    return sorted(found) or None
+
+
+def resolve_build_platform(
+    image: str, override: str | None = None
+) -> tuple[str, str | None]:
+    """The platform to build ``image`` on, and a line to show the user (or None).
+
+    Starts from ``build_platform(override)``. If ``image`` has no variant for
+    it (here or in the registry):
+
+    - a platform the user chose is an error (``NoPlatformVariantError``)
+      listing the platforms the image does have;
+    - the native default falls back to one the image has (the cloud's
+      linux/amd64 first), and the line says so.
+
+    A variant that is only in the registry is fine: the caller pulls it. When
+    the platforms can't be found out (offline, no copy here) the choice
+    stands, and ``docker run`` reports any problem. The line also carries the
+    emulation note when the platform isn't this machine's.
+    """
+    platform = build_platform(override)
+    if not image_present(image, platform):
+        offered = image_platforms(image)
+        if offered is not None and platform not in offered:
+            if explicit_platform(override):
+                raise NoPlatformVariantError(
+                    f"build image {image!r} has no {platform} variant; it "
+                    f"provides {', '.join(offered)}. Choose one of those with "
+                    "--platform, $MRG_BUILD_PLATFORM or build_platform=."
+                )
+            fallback = CLOUD_PLATFORM if CLOUD_PLATFORM in offered else offered[0]
+            note = emulation_note(fallback)
+            line = (
+                f"build image {image} has no {platform} variant (this machine's "
+                f"native platform), so building {fallback} instead."
+            )
+            return fallback, f"{line} {note}" if note else line
+    return platform, emulation_note(platform)
 
 
 def _repository(image: str) -> str:

@@ -592,7 +592,10 @@ def _wire(
     monkeypatch.setattr(
         _local_bitstream, "resolve_image", lambda **kw: "sha256:img"
     )
-    monkeypatch.setattr(_local_bitstream, "emulation_note", lambda platform: None)
+    monkeypatch.setattr(
+        _local_bitstream._docker, "resolve_build_platform",
+        lambda image, override=None: ("linux/amd64", None),
+    )
     monkeypatch.setattr(
         _local_bitstream, "identity_placeholder",
         lambda image, platform=None: placeholder,

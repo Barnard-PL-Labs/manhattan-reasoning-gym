@@ -824,7 +824,7 @@ def cmd_admin(args: argparse.Namespace) -> None:
 
 def _local_report(mode: str, args: argparse.Namespace) -> None:
     """Run a local synth/pnr build and print the JSON report on stdout."""
-    from . import _local_build
+    from . import _docker, _local_build
 
     try:
         if mode == "synth":
@@ -840,7 +840,9 @@ def _local_report(mode: str, args: argparse.Namespace) -> None:
                 timing_target_mhz=args.timing_target_mhz,
                 platform=args.build_platform,
             )
-    except _local_build.SandboxUnavailableError as exc:
+    except (
+        _local_build.SandboxUnavailableError, _docker.NoPlatformVariantError
+    ) as exc:
         sys.exit(f"error: {exc}")
     print(rep.to_json())
     sys.exit(0 if rep.ok else 1)

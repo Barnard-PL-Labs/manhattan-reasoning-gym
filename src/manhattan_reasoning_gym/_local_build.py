@@ -132,8 +132,8 @@ def _build_in_docker(
     if not design.exists():
         raise FileNotFoundError(f"design not found: {design}")
 
-    platform = _docker.build_platform(platform)
-    _prepare_image(_image(), platform)
+    platform, line = _docker.resolve_build_platform(_image(), platform)
+    _prepare_image(_image(), platform, line)
     cmd = [
         "docker", "run", "--rm", "--platform", platform,
         "--network=none",
@@ -168,8 +168,9 @@ def _build_in_docker(
     return report
 
 
-def _prepare_image(image: str, platform: str) -> None:
-    """Pull ``image`` if it isn't here yet, and warn if it will run emulated.
+def _prepare_image(image: str, platform: str, line: str | None = None) -> None:
+    """Pull ``image`` if it isn't here yet; show ``line`` (from
+    ``_docker.resolve_build_platform``: a platform fallback or emulation note).
 
     Both go to stderr: stdout carries the JSON report. Without this,
     ``docker run`` pulls a missing image itself, silently, for minutes. An
@@ -179,6 +180,5 @@ def _prepare_image(image: str, platform: str) -> None:
     if not _docker.image_present(image, platform):
         # Best effort: if the pull fails, ``docker run`` below reports why.
         _docker.pull_image(image, platform=platform, stream=sys.stderr)
-    note = _docker.emulation_note(platform)
-    if note:
-        _progress.note(note, stream=sys.stderr)
+    if line:
+        _progress.note(line, stream=sys.stderr)

@@ -20,6 +20,11 @@
 - When the chosen platform isn't this machine's (amd64 on Apple silicon),
   local builds print a one-line note that Docker emulates it and the build
   will be slow.
+- A build image with no variant for the build platform is caught before the
+  build: the native default falls back to a platform the image has (the
+  cloud's linux/amd64 first) and says so; an explicitly chosen platform fails
+  with a message listing the image's platforms. A variant only in the
+  registry is pulled as before.
 - The target FPGA is documented and reported: Lattice ECP5-5G
   `LFE5UM5G-85F-8BG381` (speed grade 8). `pnr` reports have a `part` field,
   the `mrg run --local` build summary has a `target:` line, and

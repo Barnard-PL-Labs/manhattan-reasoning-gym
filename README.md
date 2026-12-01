@@ -244,6 +244,13 @@ slow. Choose the platform with:
 `mrg run --local` build summary has a `platform:` line saying whether it
 matches the cloud build.
 
+A variant that isn't on your machine yet is pulled automatically. If the image
+has no variant for the platform at all (say, a custom amd64-only
+`$MRG_LOCAL_BUILD_IMAGE` on Apple silicon), the SDK checks before building:
+with the native default it builds on a platform the image does have and says
+so in one line; a platform you chose explicitly is an error that lists the
+platforms the image provides.
+
 ```bash
 mrg run --local examples/app.py
 mrg run --local examples/app.py --sys-clk 75e6 --timing-target-mhz 80
@@ -284,8 +291,8 @@ In Python, use `mrg.cloud.App(..., local=True)`. Notes:
 - Needs Docker. Set `$MRG_LOCAL_BUILD_IMAGE` to pin the image: a sha tag
   (`ghcr.io/manhattanreasoning/mrg-sandbox:<12-char commit>`), a digest, or a
   local tag (local tags are not pulled). The manifest records the digest used.
-  An image without a variant for your build platform fails to run; pick
-  another with `--platform` (see above).
+  An image without a variant for your build platform is handled as described
+  under [Build platform](#build-platform-native-by-default).
 - One local build in flight per user: the server answers a second job
   request with `402 build_in_flight`. With a flash-time-identity image two
   `mrg run --local` can build at once; the second waits (up to 10 minutes)

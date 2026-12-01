@@ -30,7 +30,13 @@ _REPORT = {
 @pytest.fixture(autouse=True)
 def _no_image_prep(monkeypatch):
     """Pulling and the emulation check are tested in test_local_build_ux."""
-    monkeypatch.setattr(_local_build, "_prepare_image", lambda image, platform: None)
+    monkeypatch.setattr(
+        _local_build, "_prepare_image", lambda image, platform, line=None: None
+    )
+    monkeypatch.setattr(
+        _local_build._docker, "resolve_build_platform",
+        lambda image, override=None: (override or "linux/amd64", None),
+    )
     monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/amd64")
 
 

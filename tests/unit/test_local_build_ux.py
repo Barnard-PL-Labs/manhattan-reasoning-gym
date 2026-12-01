@@ -205,7 +205,6 @@ def test_the_default_platform_is_native(monkeypatch, daemon, expected):
     assert _docker.build_platform() == expected
     # Native: no emulation note.
     assert _docker.emulation_note(_docker.build_platform()) is None
-    assert _local_bitstream.emulation_note() is None
 
 
 def test_without_docker_the_machine_decides(monkeypatch):
@@ -226,8 +225,8 @@ def test_the_platform_can_be_overridden(monkeypatch):
 
 def test_the_note_shows_only_for_a_foreign_platform(monkeypatch):
     _fake_run(monkeypatch, {("docker", "version"): (0, "arm64\n")})
-    assert "amd64" in _local_bitstream.emulation_note("linux/amd64")
-    assert _local_bitstream.emulation_note("linux/arm64") is None
+    assert "amd64" in _docker.emulation_note("linux/amd64")
+    assert _docker.emulation_note("linux/arm64") is None
 
 
 def test_the_platform_label_says_whether_it_matches_the_cloud():
@@ -259,7 +258,10 @@ def test_synth_and_bitstream_builds_run_the_same_platform(monkeypatch, tmp_path)
     prepared = []
     monkeypatch.setattr(
         _local_build, "_prepare_image",
-        lambda image, platform: prepared.append(platform),
+        lambda image, platform, line: prepared.append(platform),
+    )
+    monkeypatch.setattr(
+        _docker, "image_present", lambda image, platform=None: True
     )
     monkeypatch.setattr(_local_bitstream.subprocess, "run", run)
     rep = _local_build.pnr(design)
@@ -317,12 +319,8 @@ def test_synth_pulls_only_a_missing_image_and_notes_on_stderr(
         _docker, "pull_image",
         lambda image, **kw: pulls.append((image, kw)),
     )
-    monkeypatch.setattr(
-        _docker, "emulation_note",
-        lambda platform: f"{platform} will be slow",
-    )
     monkeypatch.delenv("MRG_SANDBOX_IMAGE", raising=False)
-    _local_build._prepare_image(IMAGE, "linux/amd64")
+    _local_build._prepare_image(IMAGE, "linux/amd64", "linux/amd64 will be slow")
     captured = capsys.readouterr()
     assert captured.out == ""  # stdout is the JSON report's
     assert "linux/amd64 will be slow" in captured.err
@@ -378,12 +376,14 @@ def test_a_local_build_writes_there_and_prints_the_paths(
     monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/riscv64")
     seen = []
     monkeypatch.setattr(
-        _local_bitstream, "resolve_image",
-        lambda platform: seen.append(("resolve", platform)) or "sha256:img",
+        _docker, "resolve_build_platform",
+        lambda image, override: seen.append(("note", override)) or (
+            "linux/riscv64", "EMULATED"
+        ),
     )
     monkeypatch.setattr(
-        _local_bitstream, "emulation_note",
-        lambda platform: seen.append(("note", platform)) or "EMULATED",
+        _local_bitstream, "resolve_image",
+        lambda platform: seen.append(("resolve", platform)) or "sha256:img",
     )
     monkeypatch.setattr(
         _local_bitstream, "identity_placeholder",
@@ -401,8 +401,9 @@ def test_a_local_build_writes_there_and_prints_the_paths(
 
     out_dir = tmp_path / "build" / "my_design_v2"
     assert used["out_dir"] == out_dir.resolve()
-    assert seen == [(step, "linux/riscv64")
-                    for step in ("resolve", "note", "probe", "build")]
+    assert seen == [("note", None)] + [
+        (step, "linux/riscv64") for step in ("resolve", "probe", "build")
+    ]
     text = capsys.readouterr().out
     assert "EMULATED" in text
     assert f"bitstream: {out_dir.resolve() / 'design.bit'}" in text
@@ -679,3 +680,137 @@ def test_in_process_reports_this_machine_without_docker(monkeypatch):
     )
     monkeypatch.setattr(_docker._platform, "machine", lambda: "aarch64")
     assert _local_build.synth("d.py").platform == "linux/arm64"
+
+
+# -- a missing platform variant --------------------------------------------------
+
+
+def _variants(monkeypatch, *, local=(), remote=None, daemon="arm64"):
+    """Fake what Docker knows: variants here, the registry's, the daemon arch."""
+    monkeypatch.setattr(
+        _docker, "image_present",
+        lambda image, platform=None: platform in local,
+    )
+    monkeypatch.setattr(
+        _docker, "_registry_platforms",
+        lambda image: None if remote is None else set(remote),
+    )
+    monkeypatch.setattr(_docker, "daemon_arch", lambda: daemon)
+
+
+def test_a_variant_only_in_the_registry_is_kept_and_pulled(monkeypatch):
+    monkeypatch.delenv("MRG_BUILD_PLATFORM")
+    _variants(monkeypatch, local=("linux/amd64",),
+              remote=("linux/amd64", "linux/arm64"))
+    assert _docker.resolve_build_platform(IMAGE) == ("linux/arm64", None)
+    # ...and the pull asks for that platform (mrg synth/pnr; mrg run --local
+    # pulls its platform on every run).
+    pulls = []
+    monkeypatch.setattr(
+        _docker, "pull_image", lambda image, **kw: pulls.append(kw["platform"])
+    )
+    _local_build._prepare_image(IMAGE, "linux/arm64")
+    assert pulls == ["linux/arm64"]
+
+
+def test_the_native_default_falls_back_to_a_variant_the_image_has(monkeypatch):
+    monkeypatch.delenv("MRG_BUILD_PLATFORM")
+    custom = "ghcr.io/me/amd64-only:1"
+    _variants(monkeypatch, local=("linux/amd64",), remote=("linux/amd64",))
+    platform, line = _docker.resolve_build_platform(custom)
+    assert platform == "linux/amd64"
+    assert line.count("\n") == 0
+    assert f"{custom} has no linux/arm64 variant" in line
+    assert "building linux/amd64 instead" in line
+    assert "under emulation" in line  # the emulation note, on the same line
+
+
+def test_a_local_only_image_falls_back_too(monkeypatch):
+    monkeypatch.delenv("MRG_BUILD_PLATFORM")
+    _variants(monkeypatch, local=("linux/amd64",))
+    monkeypatch.setattr(
+        _docker, "_registry_platforms", lambda image: pytest.fail("not a registry")
+    )
+    assert _docker.resolve_build_platform("mrg-local-build:latest")[0] == "linux/amd64"
+
+
+@pytest.mark.parametrize("how", ["env", "arg"])
+def test_an_explicit_platform_the_image_lacks_is_an_error(monkeypatch, how):
+    _variants(monkeypatch, local=(), remote=("linux/amd64",), daemon="amd64")
+    if how == "env":
+        monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/arm64")
+        override = None
+    else:
+        monkeypatch.delenv("MRG_BUILD_PLATFORM")
+        override = "linux/arm64"
+    with pytest.raises(_docker.NoPlatformVariantError) as exc:
+        _docker.resolve_build_platform(IMAGE, override)
+    msg = str(exc.value)
+    assert "no linux/arm64 variant" in msg and "provides linux/amd64" in msg
+    assert "--platform" in msg
+
+
+def test_unknown_variants_leave_the_choice_alone(monkeypatch):
+    """Offline with no copy here: run as chosen; docker run reports problems."""
+    monkeypatch.delenv("MRG_BUILD_PLATFORM")
+    _variants(monkeypatch, local=(), remote=None)
+    assert _docker.resolve_build_platform(IMAGE) == ("linux/arm64", None)
+
+
+def test_a_variant_here_needs_no_registry_check(monkeypatch):
+    monkeypatch.delenv("MRG_BUILD_PLATFORM")
+    _variants(monkeypatch, local=("linux/arm64",))
+    monkeypatch.setattr(
+        _docker, "_registry_platforms", lambda image: pytest.fail("no network")
+    )
+    assert _docker.resolve_build_platform(IMAGE) == ("linux/arm64", None)
+
+
+def test_registry_platforms_skip_attestations(monkeypatch):
+    doc = [
+        {"Descriptor": {"platform": {"os": "linux", "architecture": "amd64"}}},
+        {"Descriptor": {"platform": {"os": "unknown", "architecture": "unknown"}}},
+        {"Descriptor": {"platform": {"os": "linux", "architecture": "arm64",
+                                     "variant": "v8"}}},
+    ]
+    _fake_run(monkeypatch, {("docker", "manifest", "inspect", "--verbose"): (
+        0, json.dumps(doc))})
+    assert _docker._registry_platforms(IMAGE) == {"linux/amd64", "linux/arm64"}
+    single = {"Descriptor": {"platform": {"os": "linux", "architecture": "amd64"}}}
+    _fake_run(monkeypatch, {("docker", "manifest", "inspect", "--verbose"): (
+        0, json.dumps(single))})
+    assert _docker._registry_platforms(IMAGE) == {"linux/amd64"}
+    _fake_run(monkeypatch, {("docker", "manifest"): (1, "")})
+    assert _docker._registry_platforms(IMAGE) is None
+
+
+def test_mrg_pnr_reports_a_missing_explicit_variant_cleanly(monkeypatch, capsys):
+    monkeypatch.setattr(_local_build, "_have_local_toolchain", lambda: False)
+    monkeypatch.setattr(_local_build.shutil, "which", lambda _: "/usr/bin/docker")
+
+    def no_variant(image, override=None):
+        raise _docker.NoPlatformVariantError("no linux/arm64 variant; provides x")
+
+    monkeypatch.setattr(_docker, "resolve_build_platform", no_variant)
+    monkeypatch.setattr(
+        sys, "argv", ["mrg", "pnr", __file__, "--platform", "linux/arm64"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        _cli.main()
+    assert "no linux/arm64 variant" in str(exc.value.code)
+
+
+def test_mrg_run_local_prints_the_fallback_line(monkeypatch, tmp_path, app, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        _docker, "resolve_build_platform",
+        lambda image, override: ("linux/amd64", "FALLBACK LINE"),
+    )
+    monkeypatch.setattr(_local_bitstream, "resolve_image", lambda platform: "sha:x")
+    monkeypatch.setattr(
+        _local_bitstream, "identity_placeholder",
+        lambda image, platform: (_ for _ in ()).throw(RuntimeError("stop")),
+    )
+    with pytest.raises(RuntimeError, match="stop"):
+        app._program()
+    assert "[my design/v2] FALLBACK LINE" in capsys.readouterr().out

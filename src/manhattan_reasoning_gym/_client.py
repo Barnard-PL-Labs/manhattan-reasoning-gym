@@ -36,7 +36,8 @@ _ANIM_INTERVAL = 0.08  # spinner tick when a progress callback is attached
 #
 # A server that knows its own budget (it can raise a job's build timeout)
 # says how long to wait as ``poll_deadline_s`` in the submit or job response;
-# poll_job uses that instead of this default unless the caller set a timeout.
+# poll_job waits that long when it is longer than this default, unless the
+# caller set a timeout.
 #
 # NOTE: if you change BUILD_TIMEOUT_SECONDS or BUILD_SYNTH_TIMEOUT_SECONDS in
 # the build image, this is the other half of that change.
@@ -292,15 +293,22 @@ def poll_job(
 ) -> dict:
     """Block until a job completes, and return the final job record.
 
-    ``timeout`` is the wall-clock deadline in seconds. ``None`` takes, in
-    order: ``$MRG_POLL_TIMEOUT``; the server's ``poll_deadline_s`` (from a
-    job record, or ``server_deadline_s`` from the submit response), counted
-    from when polling started; ``DEFAULT_POLL_TIMEOUT`` (see there for how
-    it's derived from the server's build ceiling). The point of the default
-    is that the client outlasts the server, so this surfaces the real
+    ``timeout`` is the wall-clock deadline in seconds. ``None`` takes
+    ``$MRG_POLL_TIMEOUT``, else ``DEFAULT_POLL_TIMEOUT`` (see there for how
+    it's derived from the server's build ceiling), raised to the server's
+    ``poll_deadline_s`` when that is longer. The point of the default is that
+    the client outlasts the server, so this surfaces the real
     ``complete``/``failed`` status rather than giving up on a build that is
     still running and may yet succeed. A timeout the caller set (argument or
     env var) always wins over the server's.
+
+    ``poll_deadline_s`` comes from the submit response (``server_deadline_s``)
+    or any job record, a later one replacing an earlier one. It is the build's
+    whole budget in seconds from submission, excluding time the job waits
+    ``queued`` (for a build slot or a free board). So while the job is
+    ``queued`` the server's deadline doesn't run down: it is counted from
+    the last time the job was seen queued, which can only overestimate the
+    wait, the safe direction. A server without the field leaves the default.
 
     The server is the authority on when a build has taken too long -- it
     enforces its own per-stage ceilings and marks the job ``failed``. This
@@ -318,8 +326,9 @@ def poll_job(
     if not explicit:
         timeout = _env_poll_timeout()
         explicit = timeout is not None
+    server_budget = None if explicit else server_poll_deadline(server_deadline_s)
     if not explicit:
-        timeout = server_poll_deadline(server_deadline_s) or DEFAULT_POLL_TIMEOUT
+        timeout = max(DEFAULT_POLL_TIMEOUT, server_budget or 0.0)
     url = f"{api_url}/jobs/{job_id}"
     headers = {"X-API-Key": api_key}
     tick = _ANIM_INTERVAL if on_poll else _BUILD_POLL_INTERVAL
@@ -350,11 +359,16 @@ def poll_job(
             failing_since = None
             resp.raise_for_status()
             job = resp.json()
-            if not explicit and (
-                server := server_poll_deadline(job.get("poll_deadline_s"))
-            ):
-                timeout = server
-                deadline = started + server
+            if not explicit:
+                server = server_poll_deadline(job.get("poll_deadline_s"))
+                if server is not None:
+                    server_budget = server
+                    timeout = max(DEFAULT_POLL_TIMEOUT, server)
+                    deadline = started + timeout
+                if server_budget is not None and job.get("status") == "queued":
+                    # Queued time is outside the server's budget: restart
+                    # the server's clock from now.
+                    deadline = max(deadline, time.monotonic() + server_budget)
             if job["status"] == "complete":
                 if on_poll:
                     on_poll(job["status"])

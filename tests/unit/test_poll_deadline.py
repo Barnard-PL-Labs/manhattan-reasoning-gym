@@ -53,14 +53,57 @@ def test_the_submit_responses_deadline_is_used(monkeypatch):
     monkeypatch.delenv("MRG_POLL_TIMEOUT", raising=False)
     monkeypatch.setattr(_client, "DEFAULT_POLL_TIMEOUT", 40.0)
     _never_finishes(monkeypatch)
-    assert _deadline_used(monkeypatch, server_deadline_s=25) == "25.0"
+    assert _deadline_used(monkeypatch, server_deadline_s=55) == "55.0"
+
+
+def test_a_server_deadline_never_shortens_the_default(monkeypatch):
+    """The client never polls less than it did before the field existed."""
+    monkeypatch.delenv("MRG_POLL_TIMEOUT", raising=False)
+    monkeypatch.setattr(_client, "DEFAULT_POLL_TIMEOUT", 40.0)
+    _never_finishes(monkeypatch, {"poll_deadline_s": 25})
+    assert _deadline_used(monkeypatch, server_deadline_s=25) == "40.0"
+
+
+def test_time_spent_queued_does_not_count_against_the_server_deadline(
+    monkeypatch,
+):
+    """poll_deadline_s excludes time queued for a build slot or a board: a
+    job queued for longer than the whole budget is still waited for."""
+    monkeypatch.delenv("MRG_POLL_TIMEOUT", raising=False)
+    monkeypatch.setattr(_client, "DEFAULT_POLL_TIMEOUT", 10.0)
+    monkeypatch.setattr(_client, "_BUILD_POLL_INTERVAL", 0.0)
+    statuses = ["queued"] * 100 + ["building"] * 1000
+    gets = []
+
+    def get(*a, **k):
+        gets.append(1)
+        return _Resp({"status": statuses[len(gets) - 1], "poll_deadline_s": 20})
+
+    monkeypatch.setattr(_client.requests, "get", get)
+    monkeypatch.setattr(_client.time, "sleep", lambda *_: None)
+    now = [0.0]
+
+    def monotonic():
+        now[0] += 1.0
+        return now[0]
+
+    monkeypatch.setattr(_client.time, "monotonic", monotonic)
+    with pytest.raises(TimeoutError, match="'building'"):
+        _client.poll_job("j", "k", "u")
+    # Far more than the 20 s budget elapsed while queued, then ~20 s building.
+    assert len(gets) > 100
+
+    # A caller's own timeout is a hard wall clock, queued or not.
+    gets.clear()
+    with pytest.raises(TimeoutError, match="'queued'"):
+        _client.poll_job("j", "k", "u", timeout=30.0)
 
 
 def test_the_job_records_deadline_is_used(monkeypatch):
     monkeypatch.delenv("MRG_POLL_TIMEOUT", raising=False)
     monkeypatch.setattr(_client, "DEFAULT_POLL_TIMEOUT", 40.0)
     _never_finishes(monkeypatch, {"poll_deadline_s": 60})
-    assert _deadline_used(monkeypatch, server_deadline_s=25) == "60.0"
+    assert _deadline_used(monkeypatch, server_deadline_s=50) == "60.0"
 
 
 def test_a_timeout_the_caller_set_wins(monkeypatch):

@@ -235,10 +235,11 @@ class App:
         self.sources = None if sources is None else list(sources)
         self.include_dir = include_dir
         # How long _program() waits for a build before giving up. None takes
-        # $MRG_POLL_TIMEOUT, else the server's poll_deadline_s for the job,
-        # else _client.DEFAULT_POLL_TIMEOUT; both are sized to outlast the
-        # server's own build ceiling. Raise it only if your designs build slower than
-        # that; lowering it risks abandoning builds that would have succeeded.
+        # $MRG_POLL_TIMEOUT, else _client.DEFAULT_POLL_TIMEOUT raised to the
+        # server's poll_deadline_s for the job when that is longer; both are
+        # sized to outlast the server's own build ceiling. Raise it only if
+        # your designs build slower than that; lowering it risks abandoning
+        # builds that would have succeeded.
         self.poll_timeout = poll_timeout
         # How read()/write() reach the board: "websocket" (default) keeps one
         # socket open across calls; "http" makes each call its own queued job

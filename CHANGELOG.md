@@ -74,8 +74,10 @@
   `mrg.Sandbox`. `$MRG_LOCAL_BUILD_IMAGE`, `$MRG_SANDBOX_IMAGE` and
   `SandboxProfile(image=...)` still choose another (`...:latest` included).
 - A cloud build waits as long as the server says: when the submit or job
-  response carries `poll_deadline_s`, it replaces the 4 h default poll
-  timeout. A timeout you set (`App(poll_timeout=...)`, `$MRG_POLL_TIMEOUT`)
+  response carries `poll_deadline_s` (the build's budget from submission,
+  excluding time queued for a build slot or board), it extends the 4 h
+  default poll timeout if longer, and time the job spends `queued` doesn't
+  count against it. A timeout you set (`App(poll_timeout=...)`, `$MRG_POLL_TIMEOUT`)
   still wins. `_client.submit` returns the job id as a `str` subclass that
   carries the deadline.
 

@@ -359,7 +359,7 @@ the variable.
 | `MRG_API_KEY` | API key for the cloud | the key `mrg login` stored |
 | `MRG_GITHUB_CLIENT_ID` | GitHub OAuth app `mrg login` uses for the device flow (`--client-id`) | the SDK's built-in app |
 | `MRG_TRANSPORT` | How `read`/`write` reach the board: `websocket` or `http` (`App(transport=...)`, `--transport`) | `websocket` |
-| `MRG_POLL_TIMEOUT` | Seconds to wait for a cloud build to finish and flash (`App(poll_timeout=...)`). Set it and it wins over the server's suggested deadline | the server's `poll_deadline_s` for the job, else 14400 (4 h) |
+| `MRG_POLL_TIMEOUT` | Seconds to wait for a cloud build to finish and flash (`App(poll_timeout=...)`). Set it and it wins over the server's suggested deadline | 14400 (4 h), or the server's `poll_deadline_s` for the job when longer (time the job waits queued doesn't count) |
 | `MRG_SYS_CLK_FREQ` | SoC compute clock in Hz (`App(sys_clk_freq=...)`, `--sys-clk`) | 50000000 |
 | `MRG_TIMING_TARGET_MHZ` | Place-and-route timing target in MHz (`App(timing_target_mhz=...)`, `--timing-target-mhz`) | the sys clock |
 | `MRG_SOLVE_CYCLE_COUNTER` | `1` builds the SoC with the solve-cycle counter (`App(solve_cycle_counter=...)`, `--solve-cycle-counter`) | off |

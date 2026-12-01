@@ -141,6 +141,7 @@ def submit(
     command: str | None = None,
     project: str | None = None,
     solve_cycle_counter: bool = False,
+    peripherals: list[str] | None = None,
 ) -> str:
     """Submit a design for build_and_program and return its job id.
 
@@ -166,6 +167,11 @@ def submit(
     accepted START to DONE/REJECTED/ABORT, and never reach the design. The
     finished job reports ``design_clock_hz``, the achieved clock to divide
     the count by. A server from before the counter ignores the field.
+
+    ``peripherals`` (names from ``list_peripherals``) asks for a board that
+    has all of them; without it the server gives a board with none. A server
+    from before peripherals would ignore the field, so ``App`` checks
+    ``list_peripherals`` first.
     """
     # Inspect local dependencies without importing or executing the design.
     url = f"{api_url}/submit"
@@ -182,6 +188,8 @@ def submit(
         data["timing_target_mhz"] = str(timing_target_mhz)
     if solve_cycle_counter:
         data["solve_cycle_counter"] = "true"
+    if peripherals:
+        data["peripherals"] = ",".join(peripherals)
     # Shown on the web dashboard; older servers ignore them.
     if command:
         data["command"] = command[:1000]
@@ -244,7 +252,11 @@ FLASH_IDENTITY_FEATURE = "flash-identity"
 
 
 def reserve_local_build(
-    api_key: str, api_url: str, *, flash_identity: bool = False
+    api_key: str,
+    api_url: str,
+    *,
+    flash_identity: bool = False,
+    peripherals: list[str] | None = None,
 ) -> dict:
     """Create the job a bitstream built on this machine is uploaded to.
 
@@ -252,7 +264,8 @@ def reserve_local_build(
     at build time, ``slot_id``, ``ip``, ``mac`` and ``expires_at`` (the
     upload deadline). ``flash_identity=True`` tells the server the bitstream
     carries the placeholder identity; a server that assigns identity at flash
-    time then sends no ``slot_id`` (or a null one).
+    time then sends no ``slot_id`` (or a null one). ``peripherals`` asks for
+    a board with them, as ``submit``'s does.
     """
     features = CLIENT_FEATURES["X-MRG-Client-Features"]
     if flash_identity:
@@ -260,6 +273,7 @@ def reserve_local_build(
     resp = requests.post(
         f"{api_url}/builds/local",
         headers={"X-API-Key": api_key, "X-MRG-Client-Features": features},
+        **({"json": {"peripherals": list(peripherals)}} if peripherals else {}),
         timeout=_REQUEST_TIMEOUT,
     )
     _raise_api_error(resp)
@@ -446,6 +460,31 @@ def list_sessions(api_key: str, api_url: str) -> list[dict]:
     )
     resp.raise_for_status()
     return resp.json()
+
+
+class PeripheralsUnsupported(RuntimeError):
+    """The server predates board peripherals (no ``GET /peripherals``)."""
+
+
+def list_peripherals(api_key: str, api_url: str) -> list[dict]:
+    """The board peripherals you can ask for (``App(peripherals=[...])``):
+    ``name``, ``kind``, ``bus``, ``address``, ``io_voltage``, ``pins``
+    (signal -> ``{"site": FPGA ball, "header_pin": ...}``), ``notes``, and
+    ``boards`` / ``free``, how many boards have it and how many are idle.
+
+    Raises:
+        PeripheralsUnsupported: The server has no peripherals endpoint.
+    """
+    resp = requests.get(
+        f"{api_url}/peripherals", headers={"X-API-Key": api_key},
+        timeout=_REQUEST_TIMEOUT,
+    )
+    if resp.status_code == 404:
+        raise PeripheralsUnsupported(
+            f"{api_url} does not support board peripherals yet"
+        )
+    resp.raise_for_status()
+    return resp.json()["peripherals"]
 
 
 def list_fpgas(api_key: str, api_url: str) -> list[dict]:

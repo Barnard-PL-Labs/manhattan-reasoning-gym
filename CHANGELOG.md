@@ -4,6 +4,14 @@
 
 ### Added
 
+- Board peripherals: `App(..., peripherals=["mpu6050"])` or `mrg run
+  --peripheral mpu6050` gets you a board with that peripheral wired to it,
+  and `mrg peripherals` lists them with their pins and how many boards are
+  free (`_client.list_peripherals`). Without one you get a board with none.
+  A name no board has, or a server too old to honour the request, is refused
+  before anything is built. The design can't drive the pins yet (that needs
+  user GPIO).
+
 - `App.abort()` cuts short a `read`/`write` blocked waiting for the board's
   reply: call it from another thread (a watchdog timer, say) and the blocked
   call raises `mrg.cloud.CallAborted`, a `ConnectionError`, at once. It is

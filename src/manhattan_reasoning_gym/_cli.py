@@ -216,6 +216,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.timing_target_mhz = args.timing_target_mhz
     if getattr(args, "solve_cycle_counter", False):
         app.solve_cycle_counter = True
+    if getattr(args, "peripherals", None):
+        app.peripherals = _app._peripheral_names(
+            list(app.peripherals or []) + args.peripherals
+        )
     if getattr(args, "sources", None):
         app.sources = list(app.sources or []) + args.sources
     if getattr(args, "include_dir", None) is not None:
@@ -567,6 +571,51 @@ def cmd_jobs(args: argparse.Namespace) -> None:
         print(_c(f"\n  showing the {len(shown)} most recent; hidden: "
                  + ", ".join(hidden), _DIM))
     print()
+
+
+def cmd_peripherals(args: argparse.Namespace) -> None:
+    api_key, api_url = _creds(args)
+    try:
+        offered = _client.list_peripherals(api_key, api_url)
+    except _client.PeripheralsUnsupported as exc:
+        sys.exit(f"error: {exc}")
+    except requests.HTTPError as exc:
+        _request_failed(exc)
+    if args.json:
+        print(json.dumps(offered, indent=2))
+        return
+    if not offered:
+        print("\n  No board has any peripherals right now.\n")
+        return
+    header = f"  {'NAME':<12}  {'KIND':<10}  {'BUS':<6}  {'BOARDS':>6}  {'FREE':>4}"
+    print()
+    print(_c(header, _BOLD))
+    print(_c("  " + "─" * (len(header) - 2), _DIM))
+    for p in offered:
+        bus = p.get("bus") or "-"
+        print(
+            f"  {p['name']:<12}  {p['kind']:<10}  {bus:<6}  "
+            f"{p['boards']:>6}  {p['free']:>4}"
+        )
+        details = []
+        if p.get("address"):
+            details.append(f"address {p['address']}")
+        if p.get("io_voltage"):
+            details.append(f"{p['io_voltage']} I/O")
+        if details:
+            print(_c(f"      {', '.join(details)}", _DIM))
+        for signal, pin in sorted((p.get("pins") or {}).items()):
+            where = pin.get("site", "?")
+            if pin.get("header_pin"):
+                where += f"  ({pin['header_pin']})"
+            print(_c(f"      {signal:<8} {where}", _DIM))
+        if p.get("notes"):
+            print(_c(f"      {p['notes']}", _DIM))
+    print(
+        "\n  Ask for one with App(..., peripherals=[\"NAME\"]) or "
+        "'mrg run --peripheral NAME'.\n"
+        "  Without one you get a board that has none.\n"
+    )
 
 
 def _job_id(args: argparse.Namespace, api_key: str, api_url: str) -> str:
@@ -956,6 +1005,11 @@ def main() -> None:
                        help="build the SoC with the FPSAT solve-cycle counter "
                             "(words 10-11 answered by the SoC; read it with "
                             "app.solve_cycles(), divide by app.design_clock_hz)")
+    run_p.add_argument("--peripheral", action="append", dest="peripherals",
+                       default=None, metavar="NAME",
+                       help="get a board with this peripheral wired to it "
+                            "('mrg peripherals' lists them; repeatable). "
+                            "Without it you get a board with none")
 
     # synth <design.py|design.v>  — local, no cloud
     synth_p = sub.add_parser(
@@ -1017,6 +1071,15 @@ def main() -> None:
                       help="operators only: every board, by number")
     st_p.add_argument("--json", action="store_true",
                       help="print the raw orchestrator response as JSON")
+
+    # peripherals [--json]
+    per_p = sub.add_parser(
+        "peripherals", parents=[common],
+        help="list the peripherals wired to boards (IMU, Ethernet, ...) "
+             "that you can ask for, with their pins",
+    )
+    per_p.add_argument("--json", action="store_true",
+                       help="print the raw orchestrator response as JSON")
 
     # jobs [--status] [--type] [-n N | --all] [--json]
     jobs_p = sub.add_parser(
@@ -1115,6 +1178,7 @@ def main() -> None:
         "run":    cmd_run,
         "status": cmd_status,
         "jobs":   cmd_jobs,
+        "peripherals": cmd_peripherals,
         "job":    cmd_job,
         "logs":   cmd_logs,
         "cancel": cmd_cancel,

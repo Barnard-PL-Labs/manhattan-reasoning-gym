@@ -231,6 +231,25 @@ hold more than one, choose with `--session ID` (the 8-character prefix is
 enough). A session's id stops working the moment it ends, and the next build
 gets a new one.
 
+### Board peripherals
+
+Some boards have extra hardware wired to a header, such as an MPU-6050 IMU.
+`mrg peripherals` lists what you can ask for, how many boards have it, how
+many are free, and where its signals are wired (FPGA ball and header pin):
+
+```python
+app = mrg.App("imu_test", design="design.py", peripherals=["mpu6050"])
+```
+
+or `mrg run design_app.py --peripheral mpu6050`. You get a board with every
+peripheral you asked for. If you don't ask for any, you get a board with
+none, never one that has something plugged in. If every matching board is
+busy, the build waits for one. A name no board has is refused before
+anything is built.
+
+Asking for a peripheral only reserves the board. Your design can't drive the
+peripheral's pins yet: that needs user GPIO, which isn't available.
+
 ### Build locally, run in the cloud: `mrg run --local`
 
 `mrg run --local` builds the bitstream on your machine and uses the cloud only
@@ -400,6 +419,8 @@ mrg run   <file.py> --local [--build-dir DIR] [--build-timeout SECONDS]
                     [--platform linux/amd64|linux/arm64]
                                             # build on this machine (Docker), upload, then run
 mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter
+mrg run   <file.py> --peripheral NAME       # a board with this peripheral (repeatable)
+mrg peripherals [--json]                    # peripherals you can ask for, with pins
 mrg status [SESSION] [--json]
 mrg jobs [--status queued|running|complete|failed|cancelled]
          [--type build|run|reset|all] [-n N | --all] [--json]

@@ -110,6 +110,21 @@ def _command_line(argv: list[str] | None = None, module: str | None = None) -> s
     return _join(head + _redact(args[1:]))
 
 
+def _peripheral_names(names) -> list[str]:
+    """``App(peripherals=...)`` as the server stores it: sorted, unique,
+    lowercase. A single string counts as one name."""
+    if names is None:
+        return []
+    if isinstance(names, str):
+        names = [names]
+    return sorted({str(n).strip().lower() for n in names} - {""})
+
+
+def _peripheral_kwargs(names: list[str] | None) -> dict:
+    """``peripherals=`` for a client call, only when there are any."""
+    return {"peripherals": list(names)} if names else {}
+
+
 def _warn_fpga_id() -> None:
     warnings.warn(
         "fpga_id is no longer used: the server picks the board, and you reach "
@@ -144,6 +159,12 @@ class App:
     ``_program()`` completes. Pass ``session=`` to reconnect to a session you
     already hold without rebuilding (``mrg run --no-program`` finds it for
     you; ``mrg status`` lists your sessions). ``fpga_id=`` is no longer used.
+
+    ``peripherals=["mpu6050"]`` asks for a board with those peripherals
+    wired to it (``mrg peripherals`` lists them and their pins). Without it
+    you get a board with none. If every board with them is busy, the build
+    waits for one, like any build waits for a free board. Your design can't
+    drive the peripheral's pins yet: that needs user GPIO, which is coming.
 
     ``read()``/``write()`` go over one WebSocket, opened on the first call and
     kept open for the whole session (the server closes it when the session
@@ -191,8 +212,13 @@ class App:
         build_dir: str | os.PathLike | None = None,
         build_timeout: int | None = None,
         build_platform: str | None = None,
+        peripherals: list[str] | None = None,
     ) -> None:
         self.name = name
+        # Board peripherals the design needs, by name ('mrg peripherals'
+        # lists them, with their pins): the board you get has all of them.
+        # Without any you get a board with none. `mrg run --peripheral` adds.
+        self.peripherals = _peripheral_names(peripherals)
         # Docker platform a local build runs on. None takes
         # $MRG_BUILD_PLATFORM, else this machine's native one (no emulation;
         # Fmax and bitstream can differ from the cloud's linux/amd64 build).
@@ -336,6 +362,7 @@ class App:
         No board is chosen: the server assigns one once the build finishes.
         ``self.session_id`` is set from the completed job.
         """
+        self._check_peripherals()
         if self.local:
             self._program_local()
             return
@@ -349,6 +376,7 @@ class App:
             command=_command_line(),
             project=self.name,
             **({"solve_cycle_counter": True} if self.solve_cycle_counter else {}),
+            **_peripheral_kwargs(self.peripherals),
             **({"sources": self.sources} if self.sources is not None else {}),
             **(
                 {"include_dir": self.include_dir}
@@ -356,6 +384,26 @@ class App:
             ),
         )
         self._wait_for_board(job_id)
+
+    def _check_peripherals(self) -> None:
+        """Before building: refuse peripherals the server doesn't have, and a
+        server too old to honour them (it would silently ignore the request
+        and hand out any board)."""
+        if not self.peripherals:
+            return
+        try:
+            offered = _client.list_peripherals(self.api_key, self.api_url)
+        except _client.PeripheralsUnsupported as exc:
+            raise RuntimeError(
+                f"{exc}; App(peripherals=...) needs a server that does"
+            ) from None
+        names = {p["name"] for p in offered}
+        unknown = [n for n in self.peripherals if n not in names]
+        if unknown:
+            raise ValueError(
+                f"no board has {', '.join(unknown)}. Peripherals you can ask "
+                f"for: {', '.join(sorted(names)) or 'none'} ('mrg peripherals')"
+            )
 
     def _program_local(self) -> None:
         """Build the bitstream here, upload it, and block until it's flashed.
@@ -448,7 +496,8 @@ class App:
         )
         built = self._local_build(out_dir, image, None)
         res = _reserve_after_build(
-            self.name, self.api_key, self.api_url, built.path
+            self.name, self.api_key, self.api_url, built.path,
+            **_peripheral_kwargs(self.peripherals),
         )
         job_id = res["job_id"]
         try:
@@ -476,7 +525,9 @@ class App:
         self._wait_for_board(job_id)
 
     def _program_local_slot_first(self, image: str) -> None:
-        res = _client.reserve_local_build(self.api_key, self.api_url)
+        res = _client.reserve_local_build(
+            self.api_key, self.api_url, **_peripheral_kwargs(self.peripherals)
+        )
         job_id = res["job_id"]
         try:
             slot_id = res.get("slot_id")
@@ -756,7 +807,12 @@ _RESERVE_RETRY_CODES = {
 
 
 def _reserve_after_build(
-    name: str, api_key: str, api_url: str, bitstream: Path | None = None
+    name: str,
+    api_key: str,
+    api_url: str,
+    bitstream: Path | None = None,
+    *,
+    peripherals: list[str] | None = None,
 ) -> dict:
     """``reserve_local_build`` for a finished flash-time-identity bitstream,
     retrying while the server answers ``503 no_build_capacity`` or
@@ -766,7 +822,8 @@ def _reserve_after_build(
     while True:
         try:
             return _client.reserve_local_build(
-                api_key, api_url, flash_identity=True
+                api_key, api_url, flash_identity=True,
+                **_peripheral_kwargs(peripherals),
             )
         except _client.LocalBuildAPIError as exc:
             reason = _RESERVE_RETRY_CODES.get(exc.code)

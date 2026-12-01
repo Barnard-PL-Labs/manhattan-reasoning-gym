@@ -4,6 +4,10 @@
 
 ### Added
 
+- `examples/gpio_loopback`: registers in front of the board's eight user
+  GPIO pins (PMOD header J31), with simulation tests. It needs a build image
+  with user GPIO (mrg-sandbox `feat/user-gpio`); designs reach the pins
+  through optional `gpio_i` / `gpio_o` / `gpio_oe` ports.
 - `App.abort()` cuts short a `read`/`write` blocked waiting for the board's
   reply: call it from another thread (a watchdog timer, say) and the blocked
   call raises `mrg.cloud.CallAborted`, a `ConnectionError`, at once. It is

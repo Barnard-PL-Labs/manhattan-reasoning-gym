@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import uuid
@@ -33,9 +34,43 @@ _ANIM_INTERVAL = 0.08  # spinner tick when a progress callback is attached
 # silently discards completed work, which is the failure this default exists to
 # prevent. Override per call, per App(poll_timeout=...), or with $MRG_POLL_TIMEOUT.
 #
+# A server that knows its own budget (it can raise a job's build timeout)
+# says how long to wait as ``poll_deadline_s`` in the submit or job response;
+# poll_job waits that long when it is longer than this default, unless the
+# caller set a timeout.
+#
 # NOTE: if you change BUILD_TIMEOUT_SECONDS or BUILD_SYNTH_TIMEOUT_SECONDS in
 # the build image, this is the other half of that change.
 DEFAULT_POLL_TIMEOUT = float(os.environ.get("MRG_POLL_TIMEOUT", 14400.0))
+
+
+class SubmittedJob(str):
+    """The job id ``submit`` returns: a plain ``str`` (so every caller that
+    treats it as one keeps working), plus the server's ``poll_deadline_s``
+    (None if the server sent none) for ``poll_job(server_deadline_s=...)``."""
+
+    poll_deadline_s: float | None
+
+    def __new__(cls, job_id: str, poll_deadline_s: float | None = None):
+        obj = super().__new__(cls, job_id)
+        obj.poll_deadline_s = poll_deadline_s
+        return obj
+
+
+def server_poll_deadline(value) -> float | None:
+    """``poll_deadline_s`` from a server response as seconds, or None when it
+    is missing or not a positive, finite number."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
+def _env_poll_timeout() -> float | None:
+    """``$MRG_POLL_TIMEOUT`` read now, or None when unset or empty."""
+    raw = os.environ.get("MRG_POLL_TIMEOUT", "").strip()
+    return float(raw) if raw else None
 
 # poll_job keeps going through connection errors and gateway errors (a server
 # restart during a deploy, a network blip) for this long before giving up.
@@ -170,7 +205,10 @@ def submit(
                 timeout=_UPLOAD_TIMEOUT,
             )
     resp.raise_for_status()
-    return resp.json()["job_id"]
+    body = resp.json()
+    return SubmittedJob(
+        body["job_id"], server_poll_deadline(body.get("poll_deadline_s"))
+    )
 
 
 class LocalBuildAPIError(RuntimeError):
@@ -250,14 +288,27 @@ def poll_job(
     api_url: str,
     timeout: float | None = None,
     on_poll=None,
+    *,
+    server_deadline_s: float | None = None,
 ) -> dict:
     """Block until a job completes, and return the final job record.
 
-    ``timeout`` is the wall-clock deadline in seconds; ``None`` uses
-    ``DEFAULT_POLL_TIMEOUT`` (see there for how it's derived from the server's
-    build ceiling). The point of the default is that the client outlasts the
-    server, so this surfaces the real ``complete``/``failed`` status rather
-    than giving up on a build that is still running and may yet succeed.
+    ``timeout`` is the wall-clock deadline in seconds. ``None`` takes
+    ``$MRG_POLL_TIMEOUT``, else ``DEFAULT_POLL_TIMEOUT`` (see there for how
+    it's derived from the server's build ceiling), raised to the server's
+    ``poll_deadline_s`` when that is longer. The point of the default is that
+    the client outlasts the server, so this surfaces the real
+    ``complete``/``failed`` status rather than giving up on a build that is
+    still running and may yet succeed. A timeout the caller set (argument or
+    env var) always wins over the server's.
+
+    ``poll_deadline_s`` comes from the submit response (``server_deadline_s``)
+    or any job record, a later one replacing an earlier one. It is the build's
+    whole budget in seconds from submission, excluding time the job waits
+    ``queued`` (for a build slot or a free board). So while the job is
+    ``queued`` the server's deadline doesn't run down: it is counted from
+    the last time the job was seen queued, which can only overestimate the
+    wait, the safe direction. A server without the field leaves the default.
 
     The server is the authority on when a build has taken too long -- it
     enforces its own per-stage ceilings and marks the job ``failed``. This
@@ -271,12 +322,18 @@ def poll_job(
     A completed build_and_program job carries ``session_id``: the handle for
     the board it was flashed onto.
     """
-    if timeout is None:
-        timeout = DEFAULT_POLL_TIMEOUT
+    explicit = timeout is not None
+    if not explicit:
+        timeout = _env_poll_timeout()
+        explicit = timeout is not None
+    server_budget = None if explicit else server_poll_deadline(server_deadline_s)
+    if not explicit:
+        timeout = max(DEFAULT_POLL_TIMEOUT, server_budget or 0.0)
     url = f"{api_url}/jobs/{job_id}"
     headers = {"X-API-Key": api_key}
     tick = _ANIM_INTERVAL if on_poll else _BUILD_POLL_INTERVAL
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     next_check = 0.0
     failing_since: float | None = None
     job = {"status": "queued"}
@@ -302,6 +359,16 @@ def poll_job(
             failing_since = None
             resp.raise_for_status()
             job = resp.json()
+            if not explicit:
+                server = server_poll_deadline(job.get("poll_deadline_s"))
+                if server is not None:
+                    server_budget = server
+                    timeout = max(DEFAULT_POLL_TIMEOUT, server)
+                    deadline = started + timeout
+                if server_budget is not None and job.get("status") == "queued":
+                    # Queued time is outside the server's budget: restart
+                    # the server's clock from now.
+                    deadline = max(deadline, time.monotonic() + server_budget)
             if job["status"] == "complete":
                 if on_poll:
                     on_poll(job["status"])

@@ -66,8 +66,10 @@ class CloudSilicon:
                 return {"status": "submit_failed", "error": str(exc)[:2000]}
 
             try:
+                deadline = getattr(job_id, "poll_deadline_s", None)
                 job = _client.poll_job(
-                    job_id, self.api_key, api_url, timeout=self.poll_timeout
+                    job_id, self.api_key, api_url, timeout=self.poll_timeout,
+                    **({"server_deadline_s": deadline} if deadline else {}),
                 )
             except RuntimeError as exc:  # build/program failed (carries logs)
                 return {"status": "build_failed", "job_id": job_id,

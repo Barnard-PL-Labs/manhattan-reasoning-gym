@@ -14,7 +14,7 @@ from pathlib import Path
 
 import requests
 
-from . import _client, _credentials, _progress, _transport
+from . import _client, _credentials, _docker, _progress, _transport
 
 # All App instances created at module import time are registered here so the
 # CLI can discover them without the user needing to export anything explicitly.
@@ -199,8 +199,9 @@ class App:
         # `mrg run --platform` sets it.
         self.build_platform = build_platform
         # Seconds a local build's gateware stage (yosys + nextpnr) may take.
-        # None takes $MRG_BUILD_TIMEOUT, else no limit (the cloud allows 30
-        # minutes). `mrg run --build-timeout` sets it.
+        # None takes $MRG_BUILD_TIMEOUT, else no limit (the cloud allows 90
+        # minutes for this stage, 3 x 30 before it). The stages before it have
+        # no limit locally either. `mrg run --build-timeout` sets it.
         _env_bt = os.environ.get("MRG_BUILD_TIMEOUT")
         self.build_timeout = build_timeout or (
             int(float(_env_bt)) if _env_bt else None
@@ -234,9 +235,11 @@ class App:
         self.sources = None if sources is None else list(sources)
         self.include_dir = include_dir
         # How long _program() waits for a build before giving up. None takes
-        # _client.DEFAULT_POLL_TIMEOUT, which is sized to outlast the server's
-        # own build ceiling. Raise it only if your designs build slower than
-        # that; lowering it risks abandoning builds that would have succeeded.
+        # $MRG_POLL_TIMEOUT, else _client.DEFAULT_POLL_TIMEOUT raised to the
+        # server's poll_deadline_s for the job when that is longer; both are
+        # sized to outlast the server's own build ceiling. Raise it only if
+        # your designs build slower than that; lowering it risks abandoning
+        # builds that would have succeeded.
         self.poll_timeout = poll_timeout
         # How read()/write() reach the board: "websocket" (default) keeps one
         # socket open across calls; "http" makes each call its own queued job
@@ -484,8 +487,8 @@ class App:
                     "the server assigns each board its network identity at "
                     "flash time, but this local build image bakes it in at "
                     "build time. Use the current public image (unset "
-                    "$MRG_LOCAL_BUILD_IMAGE, or docker pull --platform "
-                    "linux/amd64 ghcr.io/manhattanreasoning/mrg-sandbox:latest)."
+                    "$MRG_LOCAL_BUILD_IMAGE to use the image this SDK pins, "
+                    f"{_docker.SANDBOX_IMAGE})."
                 )
             out_dir = self.local_build_dir()
             print(
@@ -515,7 +518,13 @@ class App:
         self._wait_for_board(job_id)
 
     def _wait_for_board(self, job_id: str) -> None:
-        """Block until ``job_id`` is flashed onto a board; keep its session."""
+        """Block until ``job_id`` is flashed onto a board; keep its session.
+
+        A ``job_id`` from ``_client.submit`` carries the submit response's
+        ``poll_deadline_s``: how long the server says to wait, used unless
+        ``poll_timeout`` (or ``$MRG_POLL_TIMEOUT``) is set.
+        """
+        server_deadline_s = getattr(job_id, "poll_deadline_s", None)
         bar = _progress.BuildProgress(self.name)
         try:
             job = _client.poll_job(
@@ -524,6 +533,10 @@ class App:
                 self.api_url,
                 timeout=self.poll_timeout,
                 on_poll=bar.update,
+                **(
+                    {"server_deadline_s": server_deadline_s}
+                    if server_deadline_s is not None else {}
+                ),
             )
         except TimeoutError:
             # poll_job's message says the build was NOT cancelled and gives
@@ -697,6 +710,22 @@ class App:
                 self.transport, self.session_id, self.api_key, self.api_url
             )
         return self._connection
+
+    def abort(self) -> None:
+        """Cut short a ``read``/``write`` blocked in another thread.
+
+        Thread-safe and returns at once. The blocked call raises
+        ``mrg.cloud.CallAborted`` (a ``ConnectionError``); like any dropped
+        call it may or may not have run on the FPGA. The board is **not**
+        released: the session stays yours and the next ``read``/``write``
+        opens a new connection. Use it as a watchdog, e.g. from a
+        ``threading.Timer``, when a reply never comes. With no call in flight
+        it does nothing harmful. Only the WebSocket transport (the default)
+        can stall like this; on ``transport="http"`` it does nothing.
+        """
+        conn = self._connection
+        if conn is not None:
+            conn.abort()
 
     def _close_connection(self) -> None:
         if self._connection is not None:

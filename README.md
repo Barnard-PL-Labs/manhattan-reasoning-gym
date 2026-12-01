@@ -27,8 +27,14 @@ For local synth/PnR and sandboxing, pull the pinned toolchain image once (the
 SDK runs it for you — you never install yosys/nextpnr/LiteX):
 
 ```bash
-docker pull ghcr.io/manhattanreasoning/mrg-sandbox:latest
+docker pull ghcr.io/manhattanreasoning/mrg-sandbox@sha256:6ecaf8ad1b02eabc37784590edfefca000c0c7de772e6c97c8b039e91d4ab843
 ```
+
+Each SDK release pins the image by digest: the same one the cloud build runs
+(mrg-sandbox commit `1d5e78d5346b`), so a local build can't drift from the
+cloud's toolchain when the image's `latest` tag moves. `$MRG_LOCAL_BUILD_IMAGE`
+(`mrg run --local`) and `$MRG_SANDBOX_IMAGE` (`mrg synth`/`pnr`) choose another
+image (see [Environment variables](#environment-variables)).
 
 The image is about 1.7 GB compressed. If it isn't pulled yet, the first local
 build pulls it and shows which image and how big while it downloads. When the
@@ -144,6 +150,22 @@ the server closes it when the session ends. On a network that blocks WebSockets,
 instead: `App(..., transport="http")`, `MRG_TRANSPORT=http`, or
 `--transport http` on `mrg run` / `mrg read` / `mrg write`. HTTP works
 anywhere but is much slower: each call is a queued job (about 0.5 s or more).
+
+A WebSocket call waits for the board's reply with no time limit. To cut a call
+that is stuck, call `app.abort()` from another thread, for example from a
+watchdog timer. It is thread-safe and returns at once; the stuck call raises
+`mrg.cloud.CallAborted` (a `ConnectionError`). As with any dropped call, the
+operation may or may not have run on the FPGA. The board is **not** released:
+the next `read`/`write` opens a new connection.
+
+```python
+watchdog = threading.Timer(30, app.abort)  # give up on a reply after 30 s
+watchdog.start()
+try:
+    result = app.read(0x8)
+finally:
+    watchdog.cancel()
+```
 
 Or drive it from the CLI with a file that defines an `App` and an
 `@app.local_entrypoint()` — see [`examples/app.py`](https://github.com/ManhattanReasoning/manhattan-reasoning-sdk/blob/main/examples/app.py), which
@@ -288,9 +310,11 @@ run `mrg run --local` again).
 
 In Python, use `mrg.cloud.App(..., local=True)`. Notes:
 
-- Needs Docker. Set `$MRG_LOCAL_BUILD_IMAGE` to pin the image: a sha tag
-  (`ghcr.io/manhattanreasoning/mrg-sandbox:<12-char commit>`), a digest, or a
-  local tag (local tags are not pulled). The manifest records the digest used.
+- Needs Docker. The image is pinned by digest per SDK release (the cloud
+  build's). Set `$MRG_LOCAL_BUILD_IMAGE` to use another: a sha tag
+  (`ghcr.io/manhattanreasoning/mrg-sandbox:<12-char commit>`), a digest,
+  `...:latest`, or a local tag (local tags are not pulled). The manifest
+  records the digest used.
   An image without a variant for your build platform is handled as described
   under [Build platform](#build-platform-native-by-default).
 - One local build in flight per user: the server answers a second job
@@ -298,10 +322,17 @@ In Python, use `mrg.cloud.App(..., local=True)`. Notes:
   `mrg run --local` can build at once; the second waits (up to 10 minutes)
   for the first to finish flashing before it creates its job. If it gives up,
   the error says where the built bitstream is.
-- Local builds have no time limit on the gateware stage (yosys + nextpnr); the
-  cloud allows 30 minutes. To set one, use `mrg run --local --build-timeout
-  SECONDS`, `$MRG_BUILD_TIMEOUT` or `App(..., build_timeout=SECONDS)`. A build
-  that hits it says so and names these options.
+- Local builds have no time limit by default. The cloud allows 30 minutes for
+  each of the three stages before the gateware stage and 90 minutes for the
+  gateware stage (yosys + nextpnr). To limit the gateware stage locally, use
+  `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT` or
+  `App(..., build_timeout=SECONDS)`; a build that hits it says so and names
+  these options. These settings never change a cloud build's limits.
+- Place-and-route gets the cloud's memory ceiling (26624 MB), capped at the
+  memory Docker has (on macOS and Windows, the Docker VM's; raise it in Docker
+  Desktop's settings for large designs). A ceiling above what Docker has could
+  never be reached: the kernel would kill the build first, with no log saying
+  why. Set `$MRG_BUILD_MAX_MEMORY_MB` to choose another.
 - Single design file only (`--include-dir` / `--source` are not supported yet).
 
 ## Authentication (cloud only)
@@ -333,6 +364,28 @@ Two runnable notebooks in [`examples/notebooks/`](https://github.com/ManhattanRe
 The shared `examples/design.py` is a tiny tunable multiply-accumulate; tweak its
 `WIDTH` and watch DSP/Fmax move. `examples/agent.py` is the sandboxed agent, and
 `examples/app.py` is the `mrg run` app that drives the MAC on real silicon.
+
+## Environment variables
+
+Every setting below can also be given as an argument; an argument wins over
+the variable.
+
+| Variable | What it sets | Default |
+|---|---|---|
+| `MRG_API_KEY` | API key for the cloud | the key `mrg login` stored |
+| `MRG_GITHUB_CLIENT_ID` | GitHub OAuth app `mrg login` uses for the device flow (`--client-id`) | the SDK's built-in app |
+| `MRG_TRANSPORT` | How `read`/`write` reach the board: `websocket` or `http` (`App(transport=...)`, `--transport`) | `websocket` |
+| `MRG_POLL_TIMEOUT` | Seconds to wait for a cloud build to finish and flash (`App(poll_timeout=...)`). Set it and it wins over the server's suggested deadline | 14400 (4 h), or the server's `poll_deadline_s` for the job when longer (time the job waits queued doesn't count) |
+| `MRG_SYS_CLK_FREQ` | SoC compute clock in Hz (`App(sys_clk_freq=...)`, `--sys-clk`) | 50000000 |
+| `MRG_TIMING_TARGET_MHZ` | Place-and-route timing target in MHz (`App(timing_target_mhz=...)`, `--timing-target-mhz`) | the sys clock |
+| `MRG_SOLVE_CYCLE_COUNTER` | `1` builds the SoC with the solve-cycle counter (`App(solve_cycle_counter=...)`, `--solve-cycle-counter`) | off |
+| `MRG_BUILD_PLATFORM` | Docker platform for local builds, e.g. `linux/amd64` (`--platform`) | this machine's native platform |
+| `MRG_LOCAL_BUILD_IMAGE` | Image `mrg run --local` builds in | the pinned `mrg-sandbox@sha256:6ecaf8ad…` |
+| `MRG_SANDBOX_IMAGE` | Image `mrg synth`/`mrg pnr` run in | the pinned `mrg-sandbox@sha256:6ecaf8ad…` |
+| `MRG_BUILD_DIR` | Output folder for `mrg run --local` (`App(build_dir=...)`, `--build-dir`) | `./build/<app name>/` |
+| `MRG_BUILD_TIMEOUT` | Seconds the gateware stage of a local build may take (`App(build_timeout=...)`, `--build-timeout`) | no limit |
+| `MRG_BUILD_MAX_MEMORY_MB` | Place-and-route memory ceiling of a local build, in MB | 26624 (the cloud's), capped at Docker's memory |
+| `MRG_WORKSPACE` | Folder a sandboxed agent shares with the trusted broker (`mrg.Sandbox`, `promote(workspace=...)`) | `/work` |
 
 ## CLI reference
 

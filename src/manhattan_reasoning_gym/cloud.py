@@ -12,9 +12,11 @@ import os
 
 from ._app import App, RegisterMap
 from ._client import ReclockError, get_session, list_sessions, release_session
+from ._transport import CallAborted
 
 __all__ = [
     "App",
+    "CallAborted",
     "ReclockError",
     "RegisterMap",
     "get_session",

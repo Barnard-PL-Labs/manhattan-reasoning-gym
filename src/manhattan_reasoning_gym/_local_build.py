@@ -22,7 +22,9 @@ from pathlib import Path
 from . import _docker, _progress
 from ._report import BuildReport
 
-DEFAULT_SANDBOX_IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
+#: Pinned by digest per SDK release (``_docker.SANDBOX_IMAGE``);
+#: ``$MRG_SANDBOX_IMAGE`` overrides it.
+DEFAULT_SANDBOX_IMAGE = _docker.SANDBOX_IMAGE
 
 
 class SandboxUnavailableError(RuntimeError):

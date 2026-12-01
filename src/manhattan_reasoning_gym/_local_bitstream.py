@@ -25,12 +25,17 @@ host makes once it assigns identity at flash time.
 It runs in the build image, never on the host toolchain: the image pins the
 toolchain the Cloud itself uses, and the manifest records that image's digest
 so any run can be traced back to the exact build environment. The image is
-``$MRG_LOCAL_BUILD_IMAGE``, by default the public
-``ghcr.io/manhattanreasoning/mrg-sandbox:latest``, which carries the build
-pipeline (``cloud_fpga_firmware.compiler``) the cloud builds run. Set it to a sha
-tag (``...mrg-sandbox:<12-char commit>``) or a digest to pin one. An older
-private ``mrg-local-build`` image still works: the build falls back to the
-pipeline's old import path.
+``$MRG_LOCAL_BUILD_IMAGE``, by default the public mrg-sandbox image pinned by
+digest for this SDK release (``_docker.SANDBOX_IMAGE``, the same digest the
+cloud build pins), which carries the build pipeline
+(``cloud_fpga_firmware.compiler``) the cloud builds run. Set it to another sha
+tag (``...mrg-sandbox:<12-char commit>``), a digest or ``...:latest`` to run a
+different one. An older private ``mrg-local-build`` image still works: the
+build falls back to the pipeline's old import path.
+
+Local builds have no time limit by default, and the place-and-route memory
+ceiling follows the cloud's (capped at what Docker has); see
+``build_bitstream``.
 
 Every build targets the boards' part, ``LFE5UM5G-85F-8BG381`` (ECP5-5G, speed
 grade 8; see ``_report.FPGA_PART``), and the build summary says so. The caller
@@ -55,14 +60,29 @@ from . import _docker
 from ._local_build import SandboxUnavailableError
 from ._report import FPGA_PART_DESCRIPTION
 
-DEFAULT_LOCAL_BUILD_IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
+DEFAULT_LOCAL_BUILD_IMAGE = _docker.SANDBOX_IMAGE
 DEFAULT_SYS_CLK_FREQ = 50_000_000
-#: "No limit" for the gateware stage (``BUILD_TIMEOUT_SECONDS``). Left unset,
-#: the image applies the cloud's 1800 s; 0 times out at once. The image hands
-#: the value to ``subprocess.run(timeout=...)``, whose poll() takes at most
-#: 2**31-1 ms, so this (~24.8 days) is the largest value it accepts; one more
-#: second raises OverflowError.
+#: "No limit" for a build stage, sent as ``BUILD_TIMEOUT_SECONDS`` (gateware)
+#: and ``BUILD_SYNTH_TIMEOUT_SECONDS`` (the three stages before it). Left
+#: unset, the pipeline (mrg-sandbox ``compiler/stages.py``) applies its code
+#: defaults, 1800 s and 600 s, which are stricter than the cloud's 5400 s and
+#: 1800 s (the cloud's image sets those); 0 times out at once. The pipeline
+#: hands the value to ``subprocess.run(timeout=...)``, whose poll() takes at
+#: most 2**31-1 ms, so this (~24.8 days) is the largest value it accepts; one
+#: more second raises OverflowError.
+#:
+#: mrg-sandbox commit 24e990e (``parse_timeout``) makes 0/"none" mean "no
+#: limit" and clamps large values. The pinned image (``_docker.SANDBOX_IMAGE``)
+#: predates it, so this sentinel stays until an image with that change is
+#: published and pinned here; then send 0 instead.
 NO_BUILD_TIMEOUT = 2_147_483
+#: Place-and-route memory ceiling (``BUILD_MAX_MEMORY_MB``, the RLIMIT_AS the
+#: pipeline puts on nextpnr) in the cloud: Manhattan-Reasoning-Cloud
+#: ``infra/fargate/Dockerfile`` sets 26624 on a 30 GB task. The pipeline's own
+#: default is 8192, so without it a local build ran out of memory on designs
+#: the cloud builds. The other stages' ceiling (``BUILD_STAGE_MAX_MEMORY_MB``,
+#: 8192) is the same locally and in the cloud, so it isn't sent.
+CLOUD_BUILD_MAX_MEMORY_MB = 26_624
 
 #: Size of the identity ROM: one DP16KD block in 512 x 36 mode.
 IDENTITY_WORDS = 512
@@ -208,6 +228,34 @@ def _image() -> str:
     return os.environ.get("MRG_LOCAL_BUILD_IMAGE", DEFAULT_LOCAL_BUILD_IMAGE)
 
 
+def local_max_memory_mb() -> int:
+    """The place-and-route memory ceiling for a local build, in MB.
+
+    ``$MRG_BUILD_MAX_MEMORY_MB`` if set; else the cloud's
+    (``CLOUD_BUILD_MAX_MEMORY_MB``), capped at the memory Docker has (on
+    macOS/Windows, the Docker VM's). The cap is the safer choice: the ceiling
+    is an RLIMIT_AS, and above the machine's memory it can never bite, so a
+    runaway nextpnr would be killed by the kernel's OOM killer instead, with
+    no log saying why. At or under it, the build fails with the pipeline's
+    "RLIMIT_AS=...MB" log line. When Docker can't say, the cloud's value.
+    """
+    raw = os.environ.get("MRG_BUILD_MAX_MEMORY_MB", "").strip()
+    if raw:
+        try:
+            value = int(float(raw))
+        except ValueError:
+            value = 0
+        if value <= 0:
+            raise ValueError(
+                f"$MRG_BUILD_MAX_MEMORY_MB must be a positive number of MB, got {raw!r}"
+            )
+        return value
+    docker_mb = _docker.memory_mb()
+    if docker_mb is None:
+        return CLOUD_BUILD_MAX_MEMORY_MB
+    return min(CLOUD_BUILD_MAX_MEMORY_MB, docker_mb)
+
+
 def _require_docker() -> None:
     if shutil.which("docker") is None:
         raise SandboxUnavailableError(
@@ -222,7 +270,8 @@ def _image_digest(
     image: str, stream: TextIO | None = None, platform: str | None = None
 ) -> str:
     # A registry image is pulled (for the build platform) every time: cheap when it is
-    # current, and it keeps ``latest`` meaning latest. Offline, a copy that is
+    # current (the default is pinned by digest), and an override such as
+    # ``latest`` keeps meaning latest. Offline, a copy that is
     # already here is used as is. The pull is silent unless it downloads
     # something; then it says what and how big, and shows progress.
     pull_error = ""
@@ -449,13 +498,19 @@ def build_bitstream(
     solve_cycle_counter: bool = False,
     build_timeout: int | None = None,
     platform: str | None = None,
+    max_memory_mb: int | None = None,
 ) -> LocalBitstream:
     """Build ``design`` into ``out_dir``.
 
     ``build_timeout`` caps the gateware stage (yosys + nextpnr), in seconds
-    (the image's ``BUILD_TIMEOUT_SECONDS``). None or 0 means no limit: the
-    image's own default is the cloud's 30 minutes, so the SDK sends
-    ``NO_BUILD_TIMEOUT``, the largest value the image accepts.
+    (the image's ``BUILD_TIMEOUT_SECONDS``). None or 0 means no limit. The
+    three stages before it (design export, SoC headers, firmware) never have
+    one locally. "No limit" is sent as ``NO_BUILD_TIMEOUT``, since the
+    pipeline would otherwise apply its own defaults (see there). A cloud
+    build keeps the cloud's limits: these settings only reach a local build.
+
+    ``max_memory_mb`` is the place-and-route memory ceiling
+    (``BUILD_MAX_MEMORY_MB``); None takes ``local_max_memory_mb()``.
 
     ``platform`` is the Docker platform to build on (``_docker.build_platform``:
     default ``$MRG_BUILD_PLATFORM``, else native). The summary names it.
@@ -489,11 +544,16 @@ def build_bitstream(
     if build_timeout is not None and build_timeout < 0:
         raise ValueError(f"build_timeout must not be negative, got {build_timeout}")
     timeout = min(int(build_timeout or NO_BUILD_TIMEOUT), NO_BUILD_TIMEOUT)
+    if max_memory_mb is not None and max_memory_mb <= 0:
+        raise ValueError(f"max_memory_mb must be positive, got {max_memory_mb}")
+    memory = max_memory_mb or local_max_memory_mb()
 
     cmd = [
         "docker", "run", "--rm", "--platform", platform, "--network=none",
         "--entrypoint", "/bin/sh",
         "-e", f"BUILD_TIMEOUT_SECONDS={timeout}",
+        "-e", f"BUILD_SYNTH_TIMEOUT_SECONDS={NO_BUILD_TIMEOUT}",
+        "-e", f"BUILD_MAX_MEMORY_MB={memory}",
         *(["-e", "MRG_SOLVE_CYCLE_COUNTER=1"] if solve_cycle_counter else []),
         "-v", f"{design.parent}:/design:ro",
         "-v", f"{out_dir}:/output",

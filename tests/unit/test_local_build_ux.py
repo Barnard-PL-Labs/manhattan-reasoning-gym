@@ -814,3 +814,106 @@ def test_mrg_run_local_prints_the_fallback_line(monkeypatch, tmp_path, app, caps
     with pytest.raises(RuntimeError, match="stop"):
         app._program()
     assert "[my design/v2] FALLBACK LINE" in capsys.readouterr().out
+
+
+# -- local limits match (or exceed) the cloud's --------------------------------
+
+
+def test_the_synth_stages_have_no_limit_either(monkeypatch, tmp_path):
+    """The pipeline's own synth-stage default (600 s) is stricter than the
+    cloud's 1800 s, so a local build sends "no limit" for those stages too,
+    whatever the gateware limit is."""
+    design, runs = _timeout_docker(monkeypatch, tmp_path)
+    no_limit = _local_bitstream.NO_BUILD_TIMEOUT
+    for bt in (None, 5400):
+        _local_bitstream.build_bitstream(
+            design, out_dir=tmp_path / "o", image="sha:x", build_timeout=bt
+        )
+        assert f"BUILD_SYNTH_TIMEOUT_SECONDS={no_limit}" in _env(runs)
+
+
+def test_the_memory_ceiling_defaults_to_the_clouds(monkeypatch, tmp_path):
+    monkeypatch.delenv("MRG_BUILD_MAX_MEMORY_MB", raising=False)
+    design, runs = _timeout_docker(monkeypatch, tmp_path)
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
+    assert _local_bitstream.CLOUD_BUILD_MAX_MEMORY_MB == 26624
+    assert "BUILD_MAX_MEMORY_MB=26624" in _env(runs)
+
+
+def test_the_memory_ceiling_is_capped_at_what_docker_has(monkeypatch, tmp_path):
+    """An RLIMIT_AS above the Docker VM's memory can never bite (the OOM killer
+    would get there first, with no log), so the ceiling is the smaller one."""
+    monkeypatch.delenv("MRG_BUILD_MAX_MEMORY_MB", raising=False)
+    design, runs = _timeout_docker(monkeypatch, tmp_path)
+    monkeypatch.setattr(_docker, "memory_mb", lambda: 7836)
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
+    assert "BUILD_MAX_MEMORY_MB=7836" in _env(runs)
+    monkeypatch.setattr(_docker, "memory_mb", lambda: 64_000)
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
+    assert "BUILD_MAX_MEMORY_MB=26624" in _env(runs)
+
+
+def test_the_memory_ceiling_can_be_set(monkeypatch, tmp_path):
+    design, runs = _timeout_docker(monkeypatch, tmp_path)
+    monkeypatch.setattr(_docker, "memory_mb", lambda: 7836)
+    monkeypatch.setenv("MRG_BUILD_MAX_MEMORY_MB", "12000")
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
+    assert "BUILD_MAX_MEMORY_MB=12000" in _env(runs)
+    _local_bitstream.build_bitstream(
+        design, out_dir=tmp_path / "o", image="sha:x", max_memory_mb=4096
+    )
+    assert "BUILD_MAX_MEMORY_MB=4096" in _env(runs)
+    for bad in ("0", "-5", "lots"):
+        monkeypatch.setenv("MRG_BUILD_MAX_MEMORY_MB", bad)
+        with pytest.raises(ValueError, match="MRG_BUILD_MAX_MEMORY_MB"):
+            _local_bitstream.local_max_memory_mb()
+    with pytest.raises(ValueError):
+        _local_bitstream.build_bitstream(
+            design, out_dir=tmp_path / "o", image="sha:x", max_memory_mb=0
+        )
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [("8217448448\n", 7836), ("", None), ("0", None), ("n/a", None), (None, None)],
+)
+def test_docker_memory_is_read_from_docker_info(raw, expected):
+    assert _docker._mem_total_mb(raw) == expected
+
+
+# -- image pinning ---------------------------------------------------------------
+
+#: What the cloud build pins today (Manhattan-Reasoning-Cloud
+#: infra/fargate/Dockerfile SANDBOX_TAG / SANDBOX_DIGEST). Bump with it.
+CLOUD_SANDBOX_TAG = "1d5e78d5346b"
+CLOUD_SANDBOX_DIGEST = (
+    "sha256:6ecaf8ad1b02eabc37784590edfefca000c0c7de772e6c97c8b039e91d4ab843"
+)
+
+
+def test_every_default_image_is_the_one_pinned_by_digest():
+    from manhattan_reasoning_gym.bench import launcher
+
+    pinned = _docker.SANDBOX_IMAGE
+    assert pinned == (
+        f"ghcr.io/manhattanreasoning/mrg-sandbox@{CLOUD_SANDBOX_DIGEST}"
+    )
+    assert _docker.SANDBOX_IMAGE_TAG == CLOUD_SANDBOX_TAG
+    assert _local_bitstream.DEFAULT_LOCAL_BUILD_IMAGE == pinned
+    assert _local_build.DEFAULT_SANDBOX_IMAGE == pinned
+    assert launcher.DEFAULT_IMAGE == pinned
+    assert launcher.SandboxProfile().image == pinned
+    # A registry reference: it is pulled (by digest) for the build platform.
+    assert _docker.from_registry(pinned)
+    assert _docker._repository(pinned) == "ghcr.io/manhattanreasoning/mrg-sandbox"
+
+
+def test_the_pinned_image_can_be_overridden(monkeypatch):
+    monkeypatch.delenv("MRG_LOCAL_BUILD_IMAGE", raising=False)
+    monkeypatch.delenv("MRG_SANDBOX_IMAGE", raising=False)
+    assert _local_bitstream.image_name() == _docker.SANDBOX_IMAGE
+    assert _local_build._image() == _docker.SANDBOX_IMAGE
+    monkeypatch.setenv("MRG_LOCAL_BUILD_IMAGE", IMAGE)
+    monkeypatch.setenv("MRG_SANDBOX_IMAGE", IMAGE)
+    assert _local_bitstream.image_name() == IMAGE
+    assert _local_build._image() == IMAGE

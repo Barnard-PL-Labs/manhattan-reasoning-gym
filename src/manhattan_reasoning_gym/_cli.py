@@ -228,6 +228,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.local = True
     if getattr(args, "build_dir", None) is not None:
         app.build_dir = args.build_dir
+    if getattr(args, "build_timeout", None) is not None:
+        app.build_timeout = args.build_timeout
     if args.api_url:
         app.api_url = args.api_url
     if args.api_key:
@@ -915,6 +917,10 @@ def main() -> None:
                        help="with --local: where to put design.bit and the "
                             "build logs (default: $MRG_BUILD_DIR, else "
                             "./build/<app name>/)")
+    run_p.add_argument("--build-timeout", type=lambda s: int(float(s)),
+                       default=None, dest="build_timeout", metavar="SECONDS",
+                       help="with --local: how long the gateware stage may "
+                            "take (default: $MRG_BUILD_TIMEOUT, else 7200)")
     run_p.add_argument("--no-program", action="store_true", dest="no_program",
                        help="skip programming: reconnect to the session you "
                             "hold (its board already has the design)")

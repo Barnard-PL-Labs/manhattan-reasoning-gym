@@ -10,6 +10,7 @@ import io
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -172,35 +173,66 @@ def test_native_or_unknown_is_not_emulated(monkeypatch):
     assert _docker.emulation_note(None) is None
 
 
-def test_image_arch_from_the_classic_store(monkeypatch):
-    _fake_run(monkeypatch, {("docker", "image", "inspect"): (0, "amd64\n")})
-    assert _docker.image_arch(IMAGE) == "amd64"
+def test_image_present_for_the_build_platform(monkeypatch):
+    plat = ("docker", "image", "inspect", "--format", "{{.Architecture}}",
+            "--platform", "linux/amd64")
+    # containerd store: the platform-specific answer decides.
+    _fake_run(monkeypatch, {plat: (0, "amd64\n"),
+                            ("docker", "image", "inspect"): (0, "\n")})
+    assert _docker.image_present(IMAGE, "linux/amd64")
+    # Only an arm64 copy here: not present for amd64.
+    _fake_run(monkeypatch, {plat: (1, ""),
+                            ("docker", "image", "inspect"): (0, "arm64\n")})
+    assert not _docker.image_present(IMAGE, "linux/amd64")
+    # Older Docker without --platform: the classic store's one architecture.
+    _fake_run(monkeypatch, {plat: (1, "unknown flag"),
+                            ("docker", "image", "inspect"): (0, "amd64\n")})
+    assert _docker.image_present(IMAGE, "linux/amd64")
 
 
-def test_image_arch_from_the_containerd_store(monkeypatch):
-    native = ("docker", "image", "inspect", "--format", "{{.Architecture}}",
-              "--platform", "linux/arm64")
-    _fake_run(monkeypatch, {
-        native: (0, "arm64\n"),
-        ("docker", "image", "inspect"): (0, "\n"),
-        ("docker", "version"): (0, "arm64\n"),
-    })
-    assert _docker.image_arch(IMAGE) == "arm64"
-    _fake_run(monkeypatch, {
-        native: (0, "\n"),
-        ("docker", "image", "inspect"): (0, "\n"),
-        ("docker", "version"): (0, "arm64\n"),
-    })
-    assert _docker.image_arch(IMAGE) == "foreign"
+def test_one_platform_for_every_local_build(monkeypatch):
+    assert _docker.build_platform() == "linux/amd64"
+    assert _docker.build_arch() == "amd64"
+    # Switching it is one line: everything follows.
+    monkeypatch.setattr(_docker, "BUILD_PLATFORM", "linux/arm64")
+    assert _docker.build_arch() == "arm64"
+    _fake_run(monkeypatch, {("docker", "version"): (0, "arm64\n")})
+    assert _local_bitstream.emulation_note() is None
+    assert _docker.emulation_note() is None
 
 
-def test_the_local_bitstream_note_is_about_amd64(monkeypatch):
-    asked = []
-    monkeypatch.setattr(
-        _docker, "emulation_note", lambda arch: asked.append(arch) or "slow"
-    )
-    assert _local_bitstream.emulation_note() == "slow"
-    assert asked == ["amd64"]
+def test_the_note_follows_the_platform_choice(monkeypatch):
+    _fake_run(monkeypatch, {("docker", "version"): (0, "arm64\n")})
+    assert "amd64" in _local_bitstream.emulation_note()
+
+
+def test_synth_and_bitstream_builds_run_the_same_platform(monkeypatch, tmp_path):
+    monkeypatch.setattr(_docker, "BUILD_PLATFORM", "linux/arm64")
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    runs = []
+
+    def run(cmd, capture_output=True, text=True):
+        runs.append(cmd)
+        if cmd[:2] == ["docker", "run"] and "/bin/sh" in cmd:
+            out = next(p.split(":")[0] for p in cmd if p.endswith(":/output"))
+            (Path(out) / "design.bit").write_bytes(b"bit")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["docker", "run"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"mode": "synth", "ok": True}), ""
+            )
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    monkeypatch.setattr(_local_build, "_have_local_toolchain", lambda: False)
+    monkeypatch.setattr(_local_build.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(_local_build, "_prepare_image", lambda image: None)
+    monkeypatch.setattr(_local_bitstream.subprocess, "run", run)
+    _local_build.synth(design)
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
+    docker_runs = [c for c in runs if c[:2] == ["docker", "run"]]
+    platforms = [c[c.index("--platform") + 1] for c in docker_runs]
+    assert platforms == ["linux/arm64", "linux/arm64"]
 
 
 # -- mrg synth / pnr in Docker ---------------------------------------------------
@@ -211,22 +243,26 @@ def test_synth_pulls_only_a_missing_image_and_notes_on_stderr(
     monkeypatch, capsys, present
 ):
     pulls = []
-    monkeypatch.setattr(_docker, "image_present", lambda image: present)
+    asked = []
+    monkeypatch.setattr(
+        _docker, "image_present",
+        lambda image, platform: asked.append(platform) or present,
+    )
     monkeypatch.setattr(
         _docker, "pull_image",
         lambda image, **kw: pulls.append((image, kw)),
     )
-    monkeypatch.setattr(_docker, "image_arch", lambda image: "amd64")
-    monkeypatch.setattr(_docker, "emulation_note", lambda arch: "it will be slow")
+    monkeypatch.setattr(_docker, "emulation_note", lambda: "it will be slow")
     monkeypatch.delenv("MRG_SANDBOX_IMAGE", raising=False)
     _local_build._prepare_image(IMAGE)
     captured = capsys.readouterr()
     assert captured.out == ""  # stdout is the JSON report's
     assert "it will be slow" in captured.err
+    assert asked == ["linux/amd64"]
     if present:
         assert pulls == []
     else:
-        assert pulls == [(IMAGE, {"stream": sys.stderr})]
+        assert pulls == [(IMAGE, {"platform": "linux/amd64", "stream": sys.stderr})]
 
 
 # -- output folder ---------------------------------------------------------------
@@ -313,6 +349,7 @@ def test_cmd_run_applies_build_dir(monkeypatch):
         top = None
         local = False
         build_dir = None
+        build_timeout = None
         api_url = "https://api.example"
         api_key = "k"
         _entrypoint = staticmethod(lambda: None)
@@ -328,12 +365,13 @@ def test_cmd_run_applies_build_dir(monkeypatch):
         file="app.py", fpga_id=None, session=None, sys_clk_freq=None,
         timing_target_mhz=None, top=None, api_url=None, api_key=None,
         no_program=False, transport=None, local=True, build_dir="out/here",
+        build_timeout=600,
     )
     try:
         _cli.cmd_run(args)
     finally:
         _app._registry.remove(fake)
-    assert fake.build_dir == "out/here"
+    assert fake.build_dir == "out/here" and fake.build_timeout == 600
 
 
 # -- FPGA part -------------------------------------------------------------------
@@ -362,3 +400,104 @@ def test_the_bitstream_summary_names_the_part():
     log = "Info: Max frequency for clock 'clk': 99.00 MHz (PASS at 50.00 MHz)\n"
     summary = _local_bitstream.summarize_build(log)
     assert "target: Lattice ECP5-5G LFE5UM5G-85F, speed grade 8" in summary
+
+
+# -- gateware timeout ------------------------------------------------------------
+
+
+def _timeout_docker(monkeypatch, tmp_path, *, fail=False):
+    runs = []
+
+    def run(cmd, capture_output=True, text=True):
+        runs.append(cmd)
+        if cmd[:2] == ["docker", "run"]:
+            if fail:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "",
+                    "Build failed at build_gateware: build_gateware timed out "
+                    "after 1800 seconds.",
+                )
+            out = next(p.split(":")[0] for p in cmd if p.endswith(":/output"))
+            (Path(out) / "design.bit").write_bytes(b"bit")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    monkeypatch.setattr(_local_bitstream.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(_local_bitstream.subprocess, "run", run)
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    return design, runs
+
+
+def _env(runs):
+    """``-e`` values of the last ``docker run``."""
+    cmd = [c for c in runs if c[:2] == ["docker", "run"]][-1]
+    return [cmd[i + 1] for i, part in enumerate(cmd) if part == "-e"]
+
+
+def test_the_gateware_timeout_defaults_long_and_is_forwarded(monkeypatch, tmp_path):
+    design, runs = _timeout_docker(monkeypatch, tmp_path)
+    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
+    assert _local_bitstream.DEFAULT_BUILD_TIMEOUT > 1800
+    assert (
+        f"BUILD_TIMEOUT_SECONDS={_local_bitstream.DEFAULT_BUILD_TIMEOUT}"
+        in _env(runs)
+    )
+    _local_bitstream.build_bitstream(
+        design, out_dir=tmp_path / "o", image="sha:x", build_timeout=5400
+    )
+    assert "BUILD_TIMEOUT_SECONDS=5400" in _env(runs)
+
+
+def test_a_timed_out_build_names_the_option(monkeypatch, tmp_path):
+    design, _ = _timeout_docker(monkeypatch, tmp_path, fail=True)
+    with pytest.raises(_local_bitstream.LocalBuildError) as exc:
+        _local_bitstream.build_bitstream(
+            design, out_dir=tmp_path / "o", image="sha:x", build_timeout=1800
+        )
+    msg = str(exc.value)
+    assert "1800s limit" in msg
+    assert "build_timeout" in msg and "--build-timeout" in msg
+    assert "MRG_BUILD_TIMEOUT" in msg
+
+
+def test_other_failures_do_not_mention_the_timeout(monkeypatch, tmp_path):
+    design, runs = _timeout_docker(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        _local_bitstream.subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "yosys error"),
+    )
+    with pytest.raises(_local_bitstream.LocalBuildError) as exc:
+        _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="x")
+    assert "build_timeout" not in str(exc.value)
+
+
+def test_app_build_timeout_from_arg_env_and_cli(monkeypatch, tmp_path):
+    design = tmp_path / "design.py"
+    design.write_text("# design\n")
+    monkeypatch.setenv("MRG_BUILD_TIMEOUT", "3600")
+    a = _app.App("t", design=str(design), api_key="k")
+    b = _app.App("t", design=str(design), api_key="k", build_timeout=900)
+    monkeypatch.delenv("MRG_BUILD_TIMEOUT")
+    c = _app.App("t", design=str(design), api_key="k")
+    try:
+        assert (a.build_timeout, b.build_timeout, c.build_timeout) == (3600, 900, None)
+        seen = {}
+        monkeypatch.setattr(
+            _local_bitstream, "build_bitstream",
+            lambda *a, **kw: seen.update(kw) or _local_bitstream.LocalBitstream(
+                tmp_path / "design.bit", {}, ""
+            ),
+        )
+        b._local_build(tmp_path / "o", "sha:x", None)
+        assert seen["build_timeout"] == 900
+    finally:
+        for app in (a, b, c):
+            _app._registry.remove(app)
+
+    captured = {}
+    monkeypatch.setattr(_cli, "cmd_run", lambda args: captured.update(a=args))
+    monkeypatch.setattr(sys, "argv", ["mrg", "run", "app.py", "--local",
+                                      "--build-timeout", "5400"])
+    _cli.main()
+    assert captured["a"].build_timeout == 5400

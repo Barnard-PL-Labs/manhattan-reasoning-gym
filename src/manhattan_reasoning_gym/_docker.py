@@ -8,7 +8,7 @@
   CPU emulation (an amd64 image on Apple silicon), which makes builds several
   times slower.
 
-None of this chooses an image or a platform: callers pass in what they run.
+``build_platform()`` is the single platform all local build containers run.
 """
 
 from __future__ import annotations
@@ -34,6 +34,9 @@ _LAYER_DONE = ("Pull complete", "Already exists", "Download complete")
 #: How long the best-effort size lookup may take (it runs while the pull
 #: continues, so it only delays the first progress line).
 _SIZE_TIMEOUT = 10
+
+#: See ``build_platform()``.
+BUILD_PLATFORM = "linux/amd64"
 
 
 def _norm_arch(arch: str) -> str:
@@ -70,53 +73,57 @@ def _inspect_arch(image: str, platform: str | None = None) -> str | None:
     return _norm_arch(arch)
 
 
-def image_arch(image: str) -> str | None:
-    """Architecture ``docker run image`` (no ``--platform``) will run, if known.
+def build_platform() -> str:
+    """The one platform every local build container runs (``linux/amd64``).
 
-    The classic image store reports it directly. The containerd store reports
-    nothing for a multi-platform image, so ask for the daemon's own platform:
-    if a native copy is here, that is what runs; if not, a foreign one does.
-    Returns None when it can't tell.
+    ``mrg synth``/``mrg pnr`` and ``mrg run --local`` all pass it, so their
+    numbers come from the same toolchain binaries: amd64 and arm64 builds can
+    differ in placement, Fmax and bitstream. amd64 is what the cloud builds
+    on. Changing this one line switches every local build.
     """
-    arch = _inspect_arch(image)
-    if arch:
-        return arch
-    native = daemon_arch()
-    if native is None:
-        return None
-    if _inspect_arch(image, f"linux/{native}") == native:
-        return native
-    return "foreign"
+    return BUILD_PLATFORM
 
 
-def emulation_note(image_arch: str | None) -> str | None:
-    """A one-line note if an ``image_arch`` container runs emulated here.
+def build_arch() -> str:
+    """CPU architecture of ``build_platform()`` (``amd64``)."""
+    return _norm_arch(build_platform().split("/")[1])
 
-    ``image_arch`` is the architecture the container runs (e.g. ``amd64`` for
-    ``--platform linux/amd64``). None when it runs natively or either side is
-    unknown.
+
+def emulation_note(arch: str | None = None) -> str | None:
+    """A one-line note if an ``arch`` container runs emulated on this machine.
+
+    ``arch`` defaults to ``build_arch()``. None when it runs natively or the
+    daemon's architecture is unknown.
     """
-    if not image_arch:
-        return None
+    arch = _norm_arch(arch or build_arch())
     native = daemon_arch()
-    if native is None or _norm_arch(image_arch) == native:
+    if native is None or arch == native:
         return None
-    shown = "" if image_arch == "foreign" else f"{image_arch} "
     return (
-        f"Docker runs the {shown}build image under emulation on this {native} "
+        f"Docker runs the {arch} build image under emulation on this {native} "
         "machine, so this build will be much slower than on a native one."
     )
 
 
-def image_present(image: str) -> bool:
-    try:
-        proc = subprocess.run(
-            ["docker", "image", "inspect", "--format", "{{.Id}}", image],
-            capture_output=True, text=True,
-        )
-    except OSError:
-        return False
-    return proc.returncode == 0 and bool((proc.stdout or "").strip())
+def image_present(image: str, platform: str | None = None) -> bool:
+    """True if ``image`` is here (for ``platform``, when given).
+
+    Newer Docker answers ``image inspect --platform`` directly (needed for a
+    multi-platform image in the containerd store, which reports no
+    architecture of its own); older Docker has no such flag but reports the
+    one architecture it stores.
+    """
+    if platform is None:
+        try:
+            proc = subprocess.run(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+                capture_output=True, text=True,
+            )
+        except OSError:
+            return False
+        return proc.returncode == 0 and bool((proc.stdout or "").strip())
+    want = _norm_arch(platform.split("/")[1])
+    return want in (_inspect_arch(image, platform), _inspect_arch(image))
 
 
 def _repository(image: str) -> str:

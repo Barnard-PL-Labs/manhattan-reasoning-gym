@@ -56,10 +56,11 @@ from ._local_build import SandboxUnavailableError
 from ._report import FPGA_PART_DESCRIPTION
 
 DEFAULT_LOCAL_BUILD_IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
-#: Every container runs amd64, the platform the cloud builds on, so a local
-#: bitstream comes from the same toolchain binaries.
-_PLATFORM = "linux/amd64"
 DEFAULT_SYS_CLK_FREQ = 50_000_000
+#: Seconds the gateware stage may take in a local build (the image's
+#: ``BUILD_TIMEOUT_SECONDS``; the cloud uses 1800). Longer locally: a laptop,
+#: and above all one emulating amd64, can take several times as long.
+DEFAULT_BUILD_TIMEOUT = 7200
 
 #: Size of the identity ROM: one DP16KD block in 512 x 36 mode.
 IDENTITY_WORDS = 512
@@ -224,7 +225,9 @@ def _image_digest(image: str, stream: TextIO | None = None) -> str:
     # something; then it says what and how big, and shows progress.
     pull_error = ""
     if _from_registry(image):
-        pull = _docker.pull_image(image, platform=_PLATFORM, stream=stream)
+        pull = _docker.pull_image(
+            image, platform=_docker.build_platform(), stream=stream
+        )
         if pull.returncode != 0:
             pull_error = (pull.stderr or pull.stdout).strip()[-300:]
     proc = subprocess.run(
@@ -236,7 +239,8 @@ def _image_digest(image: str, stream: TextIO | None = None) -> str:
         why = f" (docker pull: {pull_error})" if pull_error else ""
         raise SandboxUnavailableError(
             f"local build image {image!r} is not available{why}. It is the "
-            f"public toolchain image: docker pull --platform {_PLATFORM} "
+            "public toolchain image: docker pull --platform "
+            f"{_docker.build_platform()} "
             f"{DEFAULT_LOCAL_BUILD_IMAGE} (or set $MRG_LOCAL_BUILD_IMAGE to "
             "another tag or digest)."
         )
@@ -254,8 +258,8 @@ def resolve_image(stream: TextIO | None = None) -> str:
 
 
 def emulation_note() -> str | None:
-    """One line saying the build will be slow, if Docker emulates amd64 here."""
-    return _docker.emulation_note(_PLATFORM.split("/")[1])
+    """One line saying the build will be slow, if Docker emulates its platform."""
+    return _docker.emulation_note()
 
 
 def _source_revision(design_dir: Path) -> str | None:
@@ -306,7 +310,8 @@ def identity_placeholder(image: str) -> list[int] | None:
     """
     proc = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", _PLATFORM, "--network=none",
+            "docker", "run", "--rm", "--platform", _docker.build_platform(),
+            "--network=none",
             "--entrypoint", "/bin/sh", image, "-c", _PROBE_SCRIPT,
         ],
         capture_output=True, text=True,
@@ -396,7 +401,8 @@ def patch_identity(
     patched = out_dir / f"design.slot{slot_id}.bit"
     proc = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", _PLATFORM, "--network=none",
+            "docker", "run", "--rm", "--platform", _docker.build_platform(),
+            "--network=none",
             "--entrypoint", "/bin/bash",
             "-v", f"{out_dir}:/output",
             image, "-c", _PATCH_SCRIPT, "patch",
@@ -434,8 +440,14 @@ def build_bitstream(
     top: str | None = None,
     image: str | None = None,
     solve_cycle_counter: bool = False,
+    build_timeout: int | None = None,
 ) -> LocalBitstream:
     """Build ``design`` into ``out_dir``.
+
+    ``build_timeout`` caps the gateware stage (yosys + nextpnr), in seconds:
+    the image's ``BUILD_TIMEOUT_SECONDS``. None takes
+    ``DEFAULT_BUILD_TIMEOUT``, longer than the cloud's 30 minutes because a
+    local machine (especially one emulating amd64) can be much slower.
 
     ``slot_id`` is the build slot to bake in as ``FPGA_ID`` for a
     build-time-identity image; leave it None for a flash-time-identity image
@@ -462,10 +474,15 @@ def build_bitstream(
     clear_outputs(out_dir)
     digest = image or _image_digest(_image())
     clk = sys_clk_freq or DEFAULT_SYS_CLK_FREQ
+    timeout = int(build_timeout or DEFAULT_BUILD_TIMEOUT)
+    if timeout <= 0:
+        raise ValueError(f"build_timeout must be positive, got {build_timeout}")
 
     cmd = [
-        "docker", "run", "--rm", "--platform", _PLATFORM, "--network=none",
+        "docker", "run", "--rm", "--platform", _docker.build_platform(),
+        "--network=none",
         "--entrypoint", "/bin/sh",
+        "-e", f"BUILD_TIMEOUT_SECONDS={timeout}",
         *(["-e", "MRG_SOLVE_CYCLE_COUNTER=1"] if solve_cycle_counter else []),
         "-v", f"{design.parent}:/design:ro",
         "-v", f"{out_dir}:/output",
@@ -483,9 +500,16 @@ def build_bitstream(
     (out_dir / "build.log").write_text(log)
     if proc.returncode != 0 or not bit.exists():
         tail = (proc.stderr or proc.stdout).strip()[-2000:]
+        hint = ""
+        if "build_gateware timed out" in log:
+            hint = (
+                f"\nThe gateware stage hit its {timeout}s limit. Allow more "
+                "time with App(..., build_timeout=SECONDS), "
+                "mrg run --local --build-timeout SECONDS, or $MRG_BUILD_TIMEOUT."
+            )
         raise LocalBuildError(
             f"local build failed (rc={proc.returncode}); full log in "
-            f"{out_dir / 'build.log'}\n{tail}"
+            f"{out_dir / 'build.log'}\n{tail}{hint}"
         )
 
     manifest: dict = {"target": "ecp5"}

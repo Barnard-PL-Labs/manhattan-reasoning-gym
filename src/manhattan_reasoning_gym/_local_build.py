@@ -118,7 +118,8 @@ def _build_in_docker(
 
     _prepare_image(_image())
     cmd = [
-        "docker", "run", "--rm", "--network=none",
+        "docker", "run", "--rm", "--platform", _docker.build_platform(),
+        "--network=none",
         "-v", f"{design.parent}:/work:ro",
         _image(), "mrg", mode, f"/work/{design.name}",
     ]
@@ -150,12 +151,14 @@ def _prepare_image(image: str) -> None:
 
     Both go to stderr: stdout carries the JSON report. Without this,
     ``docker run`` pulls a missing image itself, silently, for minutes. An
-    image that is already here is used as is (no pull, nothing printed), and
-    nothing here picks a platform: ``docker run`` gets the same default.
+    image that is already here (for ``build_platform()``, the same platform
+    ``mrg run --local`` builds bitstreams on) is used as is: no pull, nothing
+    printed.
     """
-    if not _docker.image_present(image):
+    platform = _docker.build_platform()
+    if not _docker.image_present(image, platform):
         # Best effort: if the pull fails, ``docker run`` below reports why.
-        _docker.pull_image(image, stream=sys.stderr)
-    note = _docker.emulation_note(_docker.image_arch(image))
+        _docker.pull_image(image, platform=platform, stream=sys.stderr)
+    note = _docker.emulation_note()
     if note:
         _progress.note(note, stream=sys.stderr)

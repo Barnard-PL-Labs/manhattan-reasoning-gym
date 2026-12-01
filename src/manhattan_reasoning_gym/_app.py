@@ -188,8 +188,16 @@ class App:
         local: bool = False,
         solve_cycle_counter: bool | None = None,
         build_dir: str | os.PathLike | None = None,
+        build_timeout: int | None = None,
     ) -> None:
         self.name = name
+        # Seconds a local build's gateware stage (yosys + nextpnr) may take.
+        # None takes $MRG_BUILD_TIMEOUT, else the local default (2 hours; the
+        # cloud's is 30 minutes). `mrg run --build-timeout` sets it.
+        _env_bt = os.environ.get("MRG_BUILD_TIMEOUT")
+        self.build_timeout = build_timeout or (
+            int(float(_env_bt)) if _env_bt else None
+        )
         # Where a local build (`local=True`) writes design.bit, manifest.json
         # and its logs. None takes $MRG_BUILD_DIR, else ./build/<name>/ under
         # the current directory; see local_build_dir().
@@ -397,6 +405,7 @@ class App:
             top=self.top,
             image=image,
             solve_cycle_counter=self.solve_cycle_counter,
+            build_timeout=self.build_timeout,
         )
         if built.summary:
             print(f"[{self.name}] {built.summary}", flush=True)

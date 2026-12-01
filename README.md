@@ -216,8 +216,9 @@ It builds in the public toolchain image,
 `ghcr.io/manhattanreasoning/mrg-sandbox`, which carries the same build pipeline
 the cloud runs (`cloud_fpga_firmware.compiler`). The SDK pulls it for you
 (linux/amd64, the platform the cloud builds on); nothing to build first.
-If Docker runs that image under emulation (an amd64 image on Apple silicon),
-the SDK prints a one-line note that the build will be slow.
+`mrg synth`, `mrg pnr` and `mrg run --local` all run that same linux/amd64
+image, so `pnr` timing matches the bitstream you build. On Apple silicon Docker
+emulates amd64, and the SDK prints a one-line note that the build will be slow.
 
 ```bash
 mrg run --local examples/app.py
@@ -266,6 +267,11 @@ In Python, use `mrg.cloud.App(..., local=True)`. Notes:
   `mrg run --local` can build at once; the second waits (up to 10 minutes)
   for the first to finish flashing before it creates its job. If it gives up,
   the error says where the built bitstream is.
+- The gateware stage (yosys + nextpnr) may take up to 2 hours locally; the
+  cloud allows 30 minutes. If a big design, or a build under emulation, needs
+  longer, raise the limit with `mrg run --local --build-timeout SECONDS`,
+  `$MRG_BUILD_TIMEOUT` or `App(..., build_timeout=SECONDS)`. A timed-out build's
+  error names these.
 - Single design file only (`--include-dir` / `--source` are not supported yet).
 
 ## Authentication (cloud only)
@@ -306,7 +312,8 @@ mrg synth <design.py>                       # local synthesis report
 mrg pnr   <design.py> [--sys-clk-mhz N] [--timing-target-mhz N] [--target-mhz N]
                                             # local full-SoC place & route
 mrg run   <file.py> [--no-program] [--session ID]  # reconnect to your session, no rebuild
-mrg run   <file.py> --local [--build-dir DIR] # build on this machine (Docker), upload, then run
+mrg run   <file.py> --local [--build-dir DIR] [--build-timeout SECONDS]
+                                            # build on this machine (Docker), upload, then run
 mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter
 mrg status [SESSION] [--json]
 mrg jobs [--status queued|running|complete|failed|cancelled]

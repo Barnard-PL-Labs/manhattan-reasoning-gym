@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shlex
@@ -509,12 +510,17 @@ class App:
                 timeout=self.poll_timeout,
                 on_poll=bar.update,
             )
-        except BaseException:
+        except TimeoutError:
+            # poll_job's message says the build was NOT cancelled and gives
+            # its id: the server keeps building, and it may still complete.
             bar.abort()
-            try:
-                _client.cancel_job(job_id, self.api_key, self.api_url)
-            except Exception:
-                pass
+            raise
+        except BaseException:
+            # Ctrl-C, or anything else that ends the wait: cancel the job so
+            # it doesn't keep building (and holding a board) for nobody, and
+            # say so either way.
+            bar.abort()
+            _cancel_abandoned_job(self.name, job_id, self.api_key, self.api_url)
             raise
         session_id = job.get("session_id")
         if not session_id:
@@ -732,6 +738,44 @@ def _reserve_after_build(
             flush=True,
         )
         time.sleep(_RESERVE_RETRY_EVERY)
+
+
+@contextlib.contextmanager
+def _sigint_shielded():
+    """Ignore Ctrl-C for the duration (main thread only), so a second press
+    cannot abort a cleanup request halfway."""
+    orig = None
+    if threading.current_thread() is threading.main_thread():
+        try:
+            orig = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except (ValueError, TypeError):
+            orig = None
+    try:
+        yield
+    finally:
+        if orig is not None:
+            signal.signal(signal.SIGINT, orig)
+
+
+def _cancel_abandoned_job(name: str, job_id: str, api_key: str, api_url: str) -> None:
+    """Cancel a job this client stopped waiting for, and tell the user.
+
+    If the cancel request fails, say the build is still running on the server
+    and how to cancel it.
+    """
+    try:
+        with _sigint_shielded():
+            _client.cancel_job(job_id, api_key, api_url)
+    except Exception as exc:
+        print(
+            f"[{name}] could not cancel build {job_id} ({exc}); it is still "
+            f"running on the server. Cancel it with: mrg cancel {job_id}",
+            file=sys.stderr, flush=True,
+        )
+        return
+    print(f"[{name}] cancelled build {job_id} on the server", file=sys.stderr,
+          flush=True)
 
 
 def _cancel_quietly(job_id: str, api_key: str, api_url: str) -> None:

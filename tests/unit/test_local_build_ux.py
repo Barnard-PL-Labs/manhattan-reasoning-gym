@@ -501,3 +501,69 @@ def test_app_build_timeout_from_arg_env_and_cli(monkeypatch, tmp_path):
                                       "--build-timeout", "5400"])
     _cli.main()
     assert captured["a"].build_timeout == 5400
+
+
+# -- Ctrl-C while waiting for a cloud build --------------------------------------
+
+
+@pytest.fixture
+def cloud_app(monkeypatch):
+    a = _app.App("demo", design="d.py", api_key="k")
+    monkeypatch.setattr(_app._client, "submit", lambda *a, **k: "build-job-123")
+    yield a
+    _app._registry.remove(a)
+
+
+def test_ctrl_c_cancels_the_build_and_says_so(monkeypatch, cloud_app, capsys):
+    import signal
+
+    seen = {}
+
+    def cancel(job_id, api_key, api_url):
+        # A second Ctrl-C can't cut the cancel request short.
+        seen["sigint"] = signal.getsignal(signal.SIGINT)
+        seen["job"] = job_id
+
+    before = signal.getsignal(signal.SIGINT)
+    monkeypatch.setattr(
+        _app._client, "poll_job",
+        lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    monkeypatch.setattr(_app._client, "cancel_job", cancel)
+    with pytest.raises(KeyboardInterrupt):
+        cloud_app._program()
+    assert seen == {"sigint": signal.SIG_IGN, "job": "build-job-123"}
+    assert signal.getsignal(signal.SIGINT) is before
+    assert "cancelled build build-job-123" in capsys.readouterr().err
+
+
+def test_a_failed_cancel_says_the_build_is_still_running(
+    monkeypatch, cloud_app, capsys
+):
+    monkeypatch.setattr(
+        _app._client, "poll_job",
+        lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+
+    def cancel(*a):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(_app._client, "cancel_job", cancel)
+    with pytest.raises(KeyboardInterrupt):
+        cloud_app._program()
+    err = capsys.readouterr().err
+    assert "still running on the server" in err
+    assert "mrg cancel build-job-123" in err
+
+
+def test_a_poll_timeout_leaves_the_build_running(monkeypatch, cloud_app):
+    """poll_job's TimeoutError says the build was NOT cancelled; keep it so."""
+    monkeypatch.setattr(
+        _app._client, "poll_job",
+        lambda *a, **k: (_ for _ in ()).throw(TimeoutError("NOT been cancelled")),
+    )
+    monkeypatch.setattr(
+        _app._client, "cancel_job", lambda *a: pytest.fail("must not cancel")
+    )
+    with pytest.raises(TimeoutError):
+        cloud_app._program()

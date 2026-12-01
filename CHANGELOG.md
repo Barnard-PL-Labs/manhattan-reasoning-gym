@@ -28,6 +28,14 @@
 
 ### Changed
 
+- Ctrl-C while waiting for a cloud build now says what happened to the job:
+  "cancelled build <id> on the server", or, if the cancel request fails,
+  that the build is still running and `mrg cancel <id>` stops it. The cancel
+  request ignores a second Ctrl-C so it can't be cut short. (The SDK already
+  sent the cancel, silently, and swallowed any error.)
+- Giving up on a build after `poll_timeout` no longer cancels it, matching
+  the timeout's own message ("The build has NOT been cancelled and may still
+  complete").
 - `mrg synth` and `mrg pnr` run the build image as linux/amd64, the platform
   `mrg run --local` and the cloud build on. Before, they ran whatever variant
   Docker picked (arm64 on Apple silicon once that variant exists), so `pnr`

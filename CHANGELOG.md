@@ -20,9 +20,19 @@
   `--um5g-85k --package CABGA381 --speed 8` to match.
 - `mrg run --local --build-dir DIR`, `$MRG_BUILD_DIR` and
   `App(..., build_dir=DIR)` choose where a local build's output goes.
+- `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT` and
+  `App(..., build_timeout=SECONDS)` set how long a local build's gateware
+  stage may take (the image's `BUILD_TIMEOUT_SECONDS`). The local default is
+  2 hours (the cloud's 30 minutes was too short for large designs under
+  emulation), and a timed-out build's error names the option.
 
 ### Changed
 
+- `mrg synth` and `mrg pnr` run the build image as linux/amd64, the platform
+  `mrg run --local` and the cloud build on. Before, they ran whatever variant
+  Docker picked (arm64 on Apple silicon once that variant exists), so `pnr`
+  timing could disagree with the bitstream actually built. One helper
+  (`_docker.build_platform()`) sets the platform for every local build.
 - `mrg run --local` writes its output to `./build/<app name>/` in the current
   directory instead of a temporary folder, replacing the previous build's
   files there, and prints the bitstream and folder paths when the build

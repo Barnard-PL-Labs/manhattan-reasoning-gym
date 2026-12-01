@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import signal
 import sys
-import tempfile
 import threading
 import time
 import warnings
@@ -187,8 +187,13 @@ class App:
         transport: str | None = None,
         local: bool = False,
         solve_cycle_counter: bool | None = None,
+        build_dir: str | os.PathLike | None = None,
     ) -> None:
         self.name = name
+        # Where a local build (`local=True`) writes design.bit, manifest.json
+        # and its logs. None takes $MRG_BUILD_DIR, else ./build/<name>/ under
+        # the current directory; see local_build_dir().
+        self.build_dir = build_dir
         # Build the SoC with the FPSAT solve-cycle counter (words 10-11 answered
         # by the SoC; see solve_cycles()). Off by default; falls back to
         # $MRG_SOLVE_CYCLE_COUNTER, and `mrg run --solve-cycle-counter` sets it.
@@ -359,11 +364,26 @@ class App:
         from . import _local_bitstream
 
         image = _local_bitstream.resolve_image()
+        if note := _local_bitstream.emulation_note():
+            print(f"[{self.name}] {note}", flush=True)
         placeholder = _local_bitstream.identity_placeholder(image)
         if placeholder is None:
             self._program_local_slot_first(image)
         else:
             self._program_local_build_first(image, placeholder)
+
+    def local_build_dir(self) -> Path:
+        """The folder a local build writes into.
+
+        ``build_dir`` if given, else ``$MRG_BUILD_DIR``, else
+        ``./build/<name>/`` in the current directory. Each build replaces the
+        previous build's files there (``design.bit``, ``manifest.json``,
+        ``build.log``, ``litex.log``, ...) and leaves anything else alone.
+        """
+        chosen = self.build_dir or os.environ.get("MRG_BUILD_DIR")
+        if chosen:
+            return Path(chosen).expanduser().resolve()
+        return (Path.cwd() / "build" / _dir_name(self.name)).resolve()
 
     def _local_build(self, out_dir: Path, image: str, slot_id: int | None):
         from . import _local_bitstream
@@ -382,10 +402,18 @@ class App:
             print(f"[{self.name}] {built.summary}", flush=True)
         return built
 
+    def _print_build_output(self, built) -> None:
+        print(
+            f"[{self.name}] bitstream: {built.path}\n"
+            f"[{self.name}] build output (manifest, build.log, litex.log): "
+            f"{built.path.parent}",
+            flush=True,
+        )
+
     def _program_local_build_first(self, image: str, placeholder: list[int]) -> None:
         from . import _local_bitstream
 
-        out_dir = Path(tempfile.mkdtemp(prefix="mrg-local-"))
+        out_dir = self.local_build_dir()
         print(
             f"[{self.name}] building locally (no board reserved until the "
             f"build finishes). Output: {out_dir}",
@@ -410,6 +438,7 @@ class App:
                     built, image=image, placeholder=placeholder,
                     slot_id=slot_id, ip=res["ip"], mac=res["mac"],
                 )
+            self._print_build_output(built)
             _client.upload_bitstream(
                 job_id, built.path, built.manifest, self.api_key, self.api_url
             )
@@ -433,7 +462,7 @@ class App:
                     "$MRG_LOCAL_BUILD_IMAGE, or docker pull --platform "
                     "linux/amd64 ghcr.io/manhattanreasoning/mrg-sandbox:latest)."
                 )
-            out_dir = Path(tempfile.mkdtemp(prefix=f"mrg-local-{job_id[:8]}-"))
+            out_dir = self.local_build_dir()
             print(
                 f"[{self.name}] reserved build slot {slot_id} "
                 f"(IP {res['ip']}); building locally, upload due by "
@@ -441,6 +470,7 @@ class App:
                 flush=True,
             )
             built = self._local_build(out_dir, image, slot_id)
+            self._print_build_output(built)
             try:
                 _client.upload_bitstream(
                     job_id, built.path, built.manifest, self.api_key, self.api_url
@@ -642,6 +672,12 @@ class App:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+
+
+def _dir_name(name: str) -> str:
+    """``name`` as a single, safe folder name (``./build/<name>/``)."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return safe or "app"
 
 
 #: After a local build, how long to keep asking for a job while the server

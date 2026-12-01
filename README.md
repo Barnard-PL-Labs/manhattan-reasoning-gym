@@ -30,6 +30,10 @@ SDK runs it for you — you never install yosys/nextpnr/LiteX):
 docker pull ghcr.io/manhattanreasoning/mrg-sandbox:latest
 ```
 
+The image is about 1.7 GB compressed. If it isn't pulled yet, the first local
+build pulls it and shows which image and how big while it downloads. When the
+image is already here, nothing is printed.
+
 If your system Python is broken or externally managed, the robust path is
 `uv venv && uv pip install manhattan-reasoning-gym`.
 
@@ -82,6 +86,24 @@ optimizes against and `timing_met` is graded on, defaulting to the sys clock;
 
 `synth` is the cheap "is it getting bigger?" signal (core-only util); `pnr`
 places & routes the full SoC for the truthful system-clock Fmax and timing.
+
+### Target FPGA
+
+Every board, and every `pnr` and `mrg run --local` build, targets one part:
+**Lattice ECP5-5G `LFE5UM5G-85F-8BG381`**, i.e. device `LFE5UM5G-85F`,
+**speed grade 8**, package `CABGA381` (the LFE5UM5G-85F-EVN board). `pnr`
+reports carry it as `part`, the `mrg run --local` build summary prints it, and
+`mrg.build.FPGA_PART` holds it.
+
+To reproduce timing with your own nextpnr, pass the same device flags:
+
+```bash
+nextpnr-ecp5 --um5g-85k --package CABGA381 --speed 8 ...
+```
+
+nextpnr-ecp5 defaults to speed grade 6, which reports a much lower Fmax for
+the same design (about 35% lower in one comparison), so leaving `--speed 8`
+out understates what the boards achieve.
 
 ## Sandboxed agents — `mrg.Sandbox`
 
@@ -194,6 +216,8 @@ It builds in the public toolchain image,
 `ghcr.io/manhattanreasoning/mrg-sandbox`, which carries the same build pipeline
 the cloud runs (`cloud_fpga_firmware.compiler`). The SDK pulls it for you
 (linux/amd64, the platform the cloud builds on); nothing to build first.
+If Docker runs that image under emulation (an amd64 image on Apple silicon),
+the SDK prints a one-line note that the build will be slow.
 
 ```bash
 mrg run --local examples/app.py
@@ -207,10 +231,14 @@ identity ROM):
    for anything, so no reservation can expire however long the build takes.
    Every build is the same for every board: the board's network identity is a
    fixed placeholder that the board host replaces when it flashes the board.
-   Output goes to a temp folder `mrg-local-*` holding `design.bit`,
-   `manifest.json` (sha256, image digest, git revision), and `build.log`; the
-   path is printed, and so is a timing/utilisation summary (Fmax per clock,
-   resource use, stage times).
+   Output goes to `./build/<app name>/` in the current directory, holding
+   `design.bit`, `manifest.json` (sha256, image digest, git revision),
+   `build.log` and nextpnr's `litex.log`. Each build replaces the previous
+   build's files there and leaves other files alone. The bitstream and folder
+   paths are printed when the build finishes, and so is a timing/utilisation
+   summary (target part, Fmax per clock, resource use, stage times). Choose
+   another folder with `mrg run --local --build-dir DIR`, `$MRG_BUILD_DIR`, or
+   `App(..., build_dir=DIR)`. Add `build/` to your `.gitignore`.
 2. Creates the job (`POST /builds/local`), retrying for up to 10 minutes while
    the server answers `503 no_build_capacity` or `402 build_in_flight`.
 3. Uploads the bitstream and manifest (`PUT /jobs/{job_id}/bitstream`). The
@@ -278,7 +306,7 @@ mrg synth <design.py>                       # local synthesis report
 mrg pnr   <design.py> [--sys-clk-mhz N] [--timing-target-mhz N] [--target-mhz N]
                                             # local full-SoC place & route
 mrg run   <file.py> [--no-program] [--session ID]  # reconnect to your session, no rebuild
-mrg run   <file.py> --local                  # build on this machine (Docker), upload, then run
+mrg run   <file.py> --local [--build-dir DIR] # build on this machine (Docker), upload, then run
 mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter
 mrg status [SESSION] [--json]
 mrg jobs [--status queued|running|complete|failed|cancelled]

@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Local builds say when they pull the build image: which image, its
+  compressed size (about 1.7 GB for the sandbox image) and a live layer count,
+  instead of a silent wait of a minute or more. Nothing is printed when the
+  image is already current. `mrg synth`/`mrg pnr` now pull a missing image
+  the same way (on stderr; stdout stays the JSON report).
+- When Docker will run the build image under emulation (the amd64 image on
+  Apple silicon), `mrg run --local` and `mrg synth`/`mrg pnr` print a one-line
+  note that the build will be slow.
+- The target FPGA is documented and reported: Lattice ECP5-5G
+  `LFE5UM5G-85F-8BG381` (speed grade 8). `pnr` reports have a `part` field,
+  the `mrg run --local` build summary has a `target:` line, and
+  `mrg.build.FPGA_PART` / `FPGA_SPEED_GRADE` / `FPGA_PART_DESCRIPTION` hold it.
+  nextpnr's default speed grade 6 gives much lower Fmax; use
+  `--um5g-85k --package CABGA381 --speed 8` to match.
+- `mrg run --local --build-dir DIR`, `$MRG_BUILD_DIR` and
+  `App(..., build_dir=DIR)` choose where a local build's output goes.
+
+### Changed
+
+- `mrg run --local` writes its output to `./build/<app name>/` in the current
+  directory instead of a temporary folder, replacing the previous build's
+  files there, and prints the bitstream and folder paths when the build
+  finishes.
+
 ## 0.5.2
 
 ### Fixed

@@ -137,3 +137,72 @@ def note(msg: str, stream: TextIO | None = None) -> None:
     stream = stream or sys.stdout
     text = f"\033[2m[mrg] {msg}\033[0m" if stream.isatty() else f"[mrg] {msg}"
     print(text, file=stream)
+
+
+def _fmt_bytes(n: int) -> str:
+    gb = n / 1e9
+    return f"{gb:.1f} GB" if gb >= 1 else f"{n / 1e6:.0f} MB"
+
+
+class PullProgress:
+    """Shown while ``docker pull`` downloads an image (nothing if it doesn't).
+
+    Creating it prints a note naming the image and, when known, its download
+    size; ``update(done, total)`` redraws a live layer count on a TTY (silent
+    otherwise); ``finish()`` prints how long it took.
+    """
+
+    def __init__(
+        self, image: str, size_bytes: int | None = None,
+        stream: TextIO | None = None,
+    ) -> None:
+        self.image = image
+        self.stream = stream or sys.stdout
+        self.color = self.stream.isatty()
+        self.start = time.monotonic()
+        self.done = 0
+        self.total = 0
+        size = f" (~{_fmt_bytes(size_bytes)} compressed)" if size_bytes else ""
+        note(
+            f"pulling the build image {image}{size}; later builds reuse it",
+            stream=self.stream,
+        )
+
+    def _c(self, text: str, *codes: str) -> str:
+        if not self.color:
+            return text
+        return "".join(codes) + text + _RESET
+
+    def update(self, done: int, total: int) -> None:
+        self.done, self.total = done, total
+        self.tick()
+
+    def tick(self) -> None:
+        if not self.color:
+            return
+        elapsed = time.monotonic() - self.start
+        frame = _FRAMES[int(elapsed * _FPS) % len(_FRAMES)]
+        layers = f"{self.done}/{self.total} layers" if self.total else "starting"
+        self.stream.write(
+            f"{_CLEAR_LINE}{self._c(frame, _CYAN, _BOLD)} "
+            f"{self._c('pulling build image', _BOLD)} "
+            f"{self._c(f'· {layers} · ', _DIM)}"
+            f"{self._c(_fmt_clock(elapsed), _YELLOW)}"
+        )
+        self.stream.flush()
+
+    def finish(self) -> None:
+        elapsed = time.monotonic() - self.start
+        if self.color:
+            self.stream.write(_CLEAR_LINE)
+        mark = self._c("✓", _GREEN, _BOLD)
+        self.stream.write(
+            f"{mark} {self._c('pulled', _BOLD)} "
+            f"{self._c(f'· {self.image} · {elapsed:.0f}s', _DIM)}\n"
+        )
+        self.stream.flush()
+
+    def abort(self) -> None:
+        if self.color:
+            self.stream.write(_CLEAR_LINE)
+            self.stream.flush()

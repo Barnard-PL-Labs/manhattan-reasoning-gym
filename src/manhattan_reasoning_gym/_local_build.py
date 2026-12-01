@@ -16,8 +16,10 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+from . import _docker, _progress
 from ._report import BuildReport
 
 DEFAULT_SANDBOX_IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
@@ -114,6 +116,7 @@ def _build_in_docker(
     if not design.exists():
         raise FileNotFoundError(f"design not found: {design}")
 
+    _prepare_image(_image())
     cmd = [
         "docker", "run", "--rm", "--network=none",
         "-v", f"{design.parent}:/work:ro",
@@ -140,3 +143,19 @@ def _build_in_docker(
     # `mrg synth/pnr` prints the JSON report even on a failed build (ok=False),
     # so parse stdout regardless of return code.
     return BuildReport.from_dict(json.loads(out))
+
+
+def _prepare_image(image: str) -> None:
+    """Pull ``image`` if it isn't here yet, and warn if it will run emulated.
+
+    Both go to stderr: stdout carries the JSON report. Without this,
+    ``docker run`` pulls a missing image itself, silently, for minutes. An
+    image that is already here is used as is (no pull, nothing printed), and
+    nothing here picks a platform: ``docker run`` gets the same default.
+    """
+    if not _docker.image_present(image):
+        # Best effort: if the pull fails, ``docker run`` below reports why.
+        _docker.pull_image(image, stream=sys.stderr)
+    note = _docker.emulation_note(_docker.image_arch(image))
+    if note:
+        _progress.note(note, stream=sys.stderr)

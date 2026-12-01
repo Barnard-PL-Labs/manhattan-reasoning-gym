@@ -31,6 +31,10 @@ pipeline (``cloud_fpga_firmware.compiler``) the cloud builds run. Set it to a sh
 tag (``...mrg-sandbox:<12-char commit>``) or a digest to pin one. An older
 private ``mrg-local-build`` image still works: the build falls back to the
 pipeline's old import path.
+
+Every build targets the boards' part, ``LFE5UM5G-85F-8BG381`` (ECP5-5G, speed
+grade 8; see ``_report.FPGA_PART``), and the build summary says so. The caller
+picks ``out_dir``; ``App`` uses ``./build/<app name>/`` by default.
 """
 
 from __future__ import annotations
@@ -45,8 +49,11 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TextIO
 
+from . import _docker
 from ._local_build import SandboxUnavailableError
+from ._report import FPGA_PART_DESCRIPTION
 
 DEFAULT_LOCAL_BUILD_IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
 #: Every container runs amd64, the platform the cloud builds on, so a local
@@ -210,16 +217,14 @@ def _from_registry(image: str) -> bool:
     return "/" in image and not image.startswith("sha256:")
 
 
-def _image_digest(image: str) -> str:
+def _image_digest(image: str, stream: TextIO | None = None) -> str:
     # A registry image is pulled (for amd64) every time: cheap when it is
     # current, and it keeps ``latest`` meaning latest. Offline, a copy that is
-    # already here is used as is.
+    # already here is used as is. The pull is silent unless it downloads
+    # something; then it says what and how big, and shows progress.
     pull_error = ""
     if _from_registry(image):
-        pull = subprocess.run(
-            ["docker", "pull", "--quiet", "--platform", _PLATFORM, image],
-            capture_output=True, text=True,
-        )
+        pull = _docker.pull_image(image, platform=_PLATFORM, stream=stream)
         if pull.returncode != 0:
             pull_error = (pull.stderr or pull.stdout).strip()[-300:]
     proc = subprocess.run(
@@ -238,14 +243,19 @@ def _image_digest(image: str) -> str:
     return digest
 
 
-def resolve_image() -> str:
+def resolve_image(stream: TextIO | None = None) -> str:
     """Digest of the local build image (``$MRG_LOCAL_BUILD_IMAGE``).
 
     Every container in one ``mrg run --local`` runs this digest, so a re-tag
-    mid-run can't mix two toolchains.
+    mid-run can't mix two toolchains. Pull progress, if any, goes to ``stream``.
     """
     _require_docker()
-    return _image_digest(_image())
+    return _image_digest(_image(), stream)
+
+
+def emulation_note() -> str | None:
+    """One line saying the build will be slow, if Docker emulates amd64 here."""
+    return _docker.emulation_note(_PLATFORM.split("/")[1])
 
 
 def _source_revision(design_dir: Path) -> str | None:
@@ -449,6 +459,7 @@ def build_bitstream(
         raise FileNotFoundError(f"design not found: {design}")
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    clear_outputs(out_dir)
     digest = image or _image_digest(_image())
     clk = sys_clk_freq or DEFAULT_SYS_CLK_FREQ
 
@@ -498,6 +509,23 @@ def build_bitstream(
         manifest["solve_cycle_counter"] = reported.get("solve_cycle_counter") is True
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return LocalBitstream(path=bit, manifest=manifest, summary=summary)
+
+
+#: What a build (and a slot patch) writes into ``out_dir``. Cleared before
+#: each build so a reused folder never mixes two builds' files.
+_OUTPUT_GLOBS = (
+    "design.bit", "design.slot*.bit", "manifest.json", "manifest.slot*.json",
+    "build.log", "litex.log", "stage_timeline.jsonl", "result.json",
+    "identity_placeholder.hex", "identity_*.hex",
+)
+
+
+def clear_outputs(out_dir: Path) -> None:
+    """Delete a previous build's files from ``out_dir``; leaves anything else."""
+    for pattern in _OUTPUT_GLOBS:
+        for path in Path(out_dir).glob(pattern):
+            if path.is_file():
+                path.unlink()
 
 
 def _pipeline_report(out_dir: Path) -> dict:
@@ -571,7 +599,7 @@ def summarize_build(litex_log: str, timeline: str = "") -> str:
     util = [m for m in _last_block(lines, _UTIL_RE) if int(m[2]) > 0]
     if not (fmax or util):
         return ""
-    parts = ["Build summary:"]
+    parts = ["Build summary:", f"  target: {FPGA_PART_DESCRIPTION}"]
     # Pipeline stages are top-level names; the tool shims time the tools
     # inside a stage as "<stage>/<tool>".
     times = _stage_times(timeline)

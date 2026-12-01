@@ -226,6 +226,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.transport = args.transport
     if getattr(args, "local", False):
         app.local = True
+    if getattr(args, "build_dir", None) is not None:
+        app.build_dir = args.build_dir
     if args.api_url:
         app.api_url = args.api_url
     if args.api_key:
@@ -908,6 +910,11 @@ def main() -> None:
                        help="build the bitstream on this machine (Docker, pinned "
                             "build image) and upload it, instead of building on "
                             "the server")
+    run_p.add_argument("--build-dir", default=None, dest="build_dir",
+                       metavar="DIR",
+                       help="with --local: where to put design.bit and the "
+                            "build logs (default: $MRG_BUILD_DIR, else "
+                            "./build/<app name>/)")
     run_p.add_argument("--no-program", action="store_true", dest="no_program",
                        help="skip programming: reconnect to the session you "
                             "hold (its board already has the design)")

@@ -151,6 +151,22 @@ instead: `App(..., transport="http")`, `MRG_TRANSPORT=http`, or
 `--transport http` on `mrg run` / `mrg read` / `mrg write`. HTTP works
 anywhere but is much slower: each call is a queued job (about 0.5 s or more).
 
+A WebSocket call waits for the board's reply with no time limit. To cut a call
+that is stuck, call `app.abort()` from another thread, for example from a
+watchdog timer. It is thread-safe and returns at once; the stuck call raises
+`mrg.cloud.CallAborted` (a `ConnectionError`). As with any dropped call, the
+operation may or may not have run on the FPGA. The board is **not** released:
+the next `read`/`write` opens a new connection.
+
+```python
+watchdog = threading.Timer(30, app.abort)  # give up on a reply after 30 s
+watchdog.start()
+try:
+    result = app.read(0x8)
+finally:
+    watchdog.cancel()
+```
+
 Or drive it from the CLI with a file that defines an `App` and an
 `@app.local_entrypoint()` — see [`examples/app.py`](https://github.com/ManhattanReasoning/manhattan-reasoning-sdk/blob/main/examples/app.py), which
 exercises the example MAC design end-to-end:

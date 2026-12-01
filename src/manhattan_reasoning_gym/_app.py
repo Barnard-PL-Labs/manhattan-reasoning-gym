@@ -711,6 +711,22 @@ class App:
             )
         return self._connection
 
+    def abort(self) -> None:
+        """Cut short a ``read``/``write`` blocked in another thread.
+
+        Thread-safe and returns at once. The blocked call raises
+        ``mrg.cloud.CallAborted`` (a ``ConnectionError``); like any dropped
+        call it may or may not have run on the FPGA. The board is **not**
+        released: the session stays yours and the next ``read``/``write``
+        opens a new connection. Use it as a watchdog, e.g. from a
+        ``threading.Timer``, when a reply never comes. With no call in flight
+        it does nothing harmful. Only the WebSocket transport (the default)
+        can stall like this; on ``transport="http"`` it does nothing.
+        """
+        conn = self._connection
+        if conn is not None:
+            conn.abort()
+
     def _close_connection(self) -> None:
         if self._connection is not None:
             self._connection.close()

@@ -124,6 +124,8 @@ class _Server:
       replying.
     - close_after_reply: close normally right after replying.
     - delay: seconds to wait before replying.
+    - stall: a threading.Event; while it is clear, requests get no reply
+      (a board read that never comes back).
     """
 
     def __init__(self):
@@ -136,6 +138,7 @@ class _Server:
         self.close_with: tuple[int, str] | None = None
         self.close_after_reply = False
         self.delay = 0.0
+        self.stall: threading.Event | None = None
         self.ended = 0  # connections whose handler has finished
         self._ended_lock = threading.Lock()
         self._server = websockets.sync.server.serve(
@@ -163,6 +166,8 @@ class _Server:
                 if self.close_with is not None:
                     ws.close(*self.close_with)
                     return
+                if self.stall is not None and not self.stall.is_set():
+                    continue  # swallow it: the client waits forever
                 if self.delay:
                     time.sleep(self.delay)
                 reply = self.replies.pop(0) if self.replies else None
@@ -693,3 +698,94 @@ def test_websockets_floor_has_sync_keepalive():
     pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
     deps = tomllib.loads(pyproject.read_text())["project"]["dependencies"]
     assert "websockets>=15.0" in deps
+
+
+# -- abort: cutting a stalled call from another thread -------------------------
+
+
+def _blocked_read(t):
+    """Start ``t.read`` in a thread; returns (thread, outcome dict)."""
+    outcome: dict = {}
+
+    def run():
+        try:
+            outcome["value"] = t.read(0x8)
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    return th, outcome
+
+
+def test_abort_from_another_thread_unblocks_a_stalled_read(server, transports):
+    t = transports(server)
+    assert t.read(0x4) == [0x4]  # socket open and working
+    server.stall = threading.Event()
+    th, outcome = _blocked_read(t)
+    assert _wait_until(lambda: len(server.requests) == 2)
+    th.join(timeout=0.3)
+    assert th.is_alive(), "the read should be stuck waiting for a reply"
+
+    started = time.monotonic()
+    t.abort()
+    assert time.monotonic() - started < 0.5  # never waits on the stuck call
+    th.join(timeout=2)
+    assert not th.is_alive()
+    err = outcome["error"]
+    assert isinstance(err, _transport.CallAborted)
+    assert isinstance(err, ConnectionError)
+    assert "aborted" in str(err) and "may or may not have run" in str(err)
+
+    # The transport stays usable: the next call opens a fresh socket.
+    server.stall.set()
+    assert t.read(0xC) == [0xC]
+    assert len(server.paths) == 2
+
+
+def test_abort_while_idle_just_replaces_the_socket(server, transports):
+    t = transports(server)
+    t.read(0x4)
+    t.abort()
+    assert t.read(0x8) == [0x8]  # not CallAborted: it started after the abort
+    assert len(server.paths) == 2
+
+
+def test_abort_before_any_call_is_harmless(server, transports):
+    t = transports(server)
+    t.abort()
+    assert t.read(0x8) == [0x8]
+    assert len(server.paths) == 1
+
+
+def test_http_abort_is_a_no_op():
+    _transport.HttpTransport("sess-0", "k", "https://api.example").abort()
+
+
+def test_app_abort_unblocks_a_read_and_keeps_the_board(
+    server, monkeypatch, tmp_path, no_release
+):
+    app = _make_app(monkeypatch, tmp_path, api_url=server.http_url)
+    app.abort()  # nothing open yet: fine
+    assert app.read(0x4) == 0x4
+    server.stall = threading.Event()
+    outcome: dict = {}
+
+    def run():
+        try:
+            app.read(0x8)
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    assert _wait_until(lambda: len(server.requests) == 2)
+    # As a watchdog would: a timer thread cuts the stalled call.
+    threading.Timer(0.05, app.abort).start()
+    th.join(timeout=2)
+    assert not th.is_alive()
+    assert isinstance(outcome["error"], mrg.cloud.CallAborted)
+    assert no_release == []  # the board was not released
+    server.stall.set()
+    assert app.read(0xC) == 0xC
+    app.release()

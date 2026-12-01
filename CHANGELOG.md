@@ -4,6 +4,11 @@
 
 ### Added
 
+- `App.abort()` cuts short a `read`/`write` blocked waiting for the board's
+  reply: call it from another thread (a watchdog timer, say) and the blocked
+  call raises `mrg.cloud.CallAborted`, a `ConnectionError`, at once. It is
+  thread-safe, keeps the session and its board (the next call reconnects),
+  and replaces reaching into `app._connection._conn` to close the socket.
 - README: one table of every environment variable the SDK reads, including
   the previously undocumented `MRG_POLL_TIMEOUT`, `MRG_SYS_CLK_FREQ`,
   `MRG_TIMING_TARGET_MHZ`, `MRG_GITHUB_CLIENT_ID` and `MRG_WORKSPACE`.

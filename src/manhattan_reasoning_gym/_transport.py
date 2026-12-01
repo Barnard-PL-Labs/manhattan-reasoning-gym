@@ -17,6 +17,7 @@ that can't open raises, and the message says how to switch.
 from __future__ import annotations
 
 import os
+import socket
 import threading
 
 import websockets.exceptions
@@ -58,6 +59,13 @@ _HTTP_HINT = (
     "If your network blocks WebSockets, use HTTP instead: "
     'App(..., transport="http") or MRG_TRANSPORT=http.'
 )
+
+
+class CallAborted(ConnectionError):
+    """A board call was cut short by ``abort()`` (``App.abort()``) from
+    another thread. Like any dropped call, it may or may not have run on the
+    FPGA. The session and its board are kept: the next call opens a fresh
+    socket. A ``ConnectionError``, so existing handlers still catch it."""
 
 
 def resolve_transport(value: str | None = None) -> str:
@@ -125,6 +133,11 @@ class HttpTransport:
     def close(self) -> None:
         """Nothing to close: every call made and finished its own request."""
 
+    def abort(self) -> None:
+        """Nothing to cut: each HTTP call is bounded by its own request
+        timeouts. Only the WebSocket transport holds a socket that can
+        stall."""
+
 
 class WebSocketTransport:
     """One WebSocket to the FPGA: opened on first use and kept open until closed.
@@ -142,6 +155,10 @@ class WebSocketTransport:
         self._api_url = api_url
         self._lock = threading.Lock()
         self._conn: websockets.sync.client.ClientConnection | None = None
+        # Bumped by abort(); a call that sees it change was aborted.
+        self._aborts = 0
+        # The socket abort() shut down; never reused for a new call.
+        self._aborted_conn: websockets.sync.client.ClientConnection | None = None
 
     def read(self, addr: int, count: int = 1) -> list[int]:
         """Read ``count`` 32-bit words starting at byte address ``addr``."""
@@ -182,6 +199,30 @@ class WebSocketTransport:
         with self._lock:
             self._close_locked()
 
+    def abort(self) -> None:
+        """Cut the socket so a call blocked on it raises ``CallAborted`` now.
+
+        Safe from any thread, and returns at once: it doesn't wait for the
+        call's lock (the blocked call holds it) or for a close handshake (a
+        stalled server would never answer one). It shuts the socket down,
+        which wakes the blocked ``recv``; the call then drops the socket and
+        raises. The session is not released: the next call opens a new
+        socket. With no call in flight it just drops the idle socket; a call
+        still opening its socket (up to ``_WS_OPEN_TIMEOUT``) isn't cut.
+        """
+        conn = self._conn
+        self._aborted_conn = conn
+        self._aborts += 1
+        if conn is None:
+            return
+        # The socket is dead to us: closing it later mustn't wait for a
+        # close handshake the stalled server won't answer.
+        conn.close_timeout = 0
+        try:
+            conn.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # already closed
+
     # -- internals; every *_locked method expects self._lock to be held -------
 
     def _transact(
@@ -189,11 +230,14 @@ class WebSocketTransport:
     ) -> _wire.WishboneResponse:
         payload = request.to_bytes()
         with self._lock:
+            aborts = self._aborts
             try:
-                conn = self._send_locked(payload)
+                conn = self._send_locked(payload, aborts)
                 raw = conn.recv()
             except websockets.exceptions.ConnectionClosed as exc:
                 self._close_locked()
+                if self._aborts != aborts:
+                    raise _aborted(what) from exc
                 raise _closed_error(exc, self._target, what) from exc
             except BaseException:
                 # Interrupted mid-exchange (e.g. Ctrl-C while waiting for the
@@ -206,15 +250,24 @@ class WebSocketTransport:
             raise RuntimeError("received an unexpected text frame")
         return _wire.WishboneResponse.from_bytes(raw)
 
-    def _send_locked(self, payload: bytes) -> websockets.sync.client.ClientConnection:
+    def _send_locked(
+        self, payload: bytes, aborts: int | None = None
+    ) -> websockets.sync.client.ClientConnection:
         """Send *payload*, replacing a socket that closed while idle.
 
+        ``aborts`` is ``self._aborts`` when the call started: if ``abort()``
+        has run since, the call raises instead of (re)connecting.
         Returns the connection the payload went out on.
         """
+        if aborts is not None and self._aborts != aborts:
+            raise _aborted("this call")
         conn = self._open_locked()
         try:
             conn.send(payload)
         except websockets.exceptions.ConnectionClosed as exc:
+            if aborts is not None and self._aborts != aborts:
+                self._close_locked()
+                raise _aborted("this call") from exc
             # The socket closed while idle (server restart, network drop,
             # session ended). websockets refuses to send on a socket that
             # isn't open, so nothing reached the server and a fresh socket
@@ -230,6 +283,8 @@ class WebSocketTransport:
         return conn
 
     def _open_locked(self) -> websockets.sync.client.ClientConnection:
+        if self._conn is not None and self._conn is self._aborted_conn:
+            self._close_locked()  # aborted while idle: start afresh
         if self._conn is None:
             self._conn = _connect(self._target, self._api_key, self._api_url)
         return self._conn
@@ -270,6 +325,13 @@ def _connect(
     # `with connect(...)`. This one deliberately outlives any single block --
     # _close_locked closes it -- so enter its context explicitly.
     return conn.__enter__()
+
+
+def _aborted(what: str) -> CallAborted:
+    return CallAborted(
+        f"{what} was aborted (abort() was called). "
+        "The operation may or may not have run on the FPGA."
+    )
 
 
 def _closed_error(

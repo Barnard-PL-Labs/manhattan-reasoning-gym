@@ -44,6 +44,12 @@ DOWNLOADING = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _cloud_platform(monkeypatch):
+    """Pin the platform; tests of the native default unset it."""
+    monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/amd64")
+
+
 class _FakePopen:
     def __init__(self, lines, rc=0):
         self.stdout = iter(lines)
@@ -160,17 +166,16 @@ def test_download_size_is_none_when_the_registry_says_nothing(monkeypatch):
 @pytest.mark.parametrize("server_arch", ["arm64", "aarch64"])
 def test_amd64_on_arm_is_emulated(monkeypatch, server_arch):
     _fake_run(monkeypatch, {("docker", "version"): (0, server_arch + "\n")})
-    note = _docker.emulation_note("amd64")
+    note = _docker.emulation_note("linux/amd64")
     assert "emulation" in note and "slow" in note and "arm64" in note
     assert "\n" not in note
 
 
 def test_native_or_unknown_is_not_emulated(monkeypatch):
     _fake_run(monkeypatch, {("docker", "version"): (0, "x86_64\n")})
-    assert _docker.emulation_note("amd64") is None
+    assert _docker.emulation_note("linux/amd64") is None
     _fake_run(monkeypatch, {("docker", "version"): (1, "")})
-    assert _docker.emulation_note("amd64") is None
-    assert _docker.emulation_note(None) is None
+    assert _docker.emulation_note("linux/amd64") is None
 
 
 def test_image_present_for_the_build_platform(monkeypatch):
@@ -190,24 +195,49 @@ def test_image_present_for_the_build_platform(monkeypatch):
     assert _docker.image_present(IMAGE, "linux/amd64")
 
 
-def test_one_platform_for_every_local_build(monkeypatch):
-    assert _docker.build_platform() == "linux/amd64"
-    assert _docker.build_arch() == "amd64"
-    # Switching it is one line: everything follows.
-    monkeypatch.setattr(_docker, "BUILD_PLATFORM", "linux/arm64")
-    assert _docker.build_arch() == "arm64"
-    _fake_run(monkeypatch, {("docker", "version"): (0, "arm64\n")})
+@pytest.mark.parametrize("daemon,expected", [
+    ("arm64\n", "linux/arm64"), ("aarch64\n", "linux/arm64"),
+    ("amd64\n", "linux/amd64"), ("x86_64\n", "linux/amd64"),
+])
+def test_the_default_platform_is_native(monkeypatch, daemon, expected):
+    monkeypatch.delenv("MRG_BUILD_PLATFORM")
+    _fake_run(monkeypatch, {("docker", "version"): (0, daemon)})
+    assert _docker.build_platform() == expected
+    # Native: no emulation note.
+    assert _docker.emulation_note(_docker.build_platform()) is None
     assert _local_bitstream.emulation_note() is None
-    assert _docker.emulation_note() is None
 
 
-def test_the_note_follows_the_platform_choice(monkeypatch):
+def test_without_docker_the_machine_decides(monkeypatch):
+    monkeypatch.delenv("MRG_BUILD_PLATFORM")
+    _fake_run(monkeypatch, {("docker", "version"): (1, "")})
+    monkeypatch.setattr(_docker._platform, "machine", lambda: "arm64")
+    assert _docker.build_platform() == "linux/arm64"
+    monkeypatch.setattr(_docker._platform, "machine", lambda: "riscv64")
+    assert _docker.build_platform() == "linux/amd64"
+
+
+def test_the_platform_can_be_overridden(monkeypatch):
+    monkeypatch.setenv("MRG_BUILD_PLATFORM", "arm64")
+    assert _docker.build_platform() == "linux/arm64"
+    assert _docker.build_platform("linux/amd64") == "linux/amd64"
+    assert _docker.build_platform("x86_64") == "linux/amd64"
+
+
+def test_the_note_shows_only_for_a_foreign_platform(monkeypatch):
     _fake_run(monkeypatch, {("docker", "version"): (0, "arm64\n")})
-    assert "amd64" in _local_bitstream.emulation_note()
+    assert "amd64" in _local_bitstream.emulation_note("linux/amd64")
+    assert _local_bitstream.emulation_note("linux/arm64") is None
+
+
+def test_the_platform_label_says_whether_it_matches_the_cloud():
+    assert "same as the cloud" in _docker.platform_label("linux/amd64")
+    label = _docker.platform_label("linux/arm64")
+    assert "linux/arm64" in label and "can differ" in label
 
 
 def test_synth_and_bitstream_builds_run_the_same_platform(monkeypatch, tmp_path):
-    monkeypatch.setattr(_docker, "BUILD_PLATFORM", "linux/arm64")
+    monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/arm64")
     design = tmp_path / "design.py"
     design.write_text("# design\n")
     runs = []
@@ -220,19 +250,54 @@ def test_synth_and_bitstream_builds_run_the_same_platform(monkeypatch, tmp_path)
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[:2] == ["docker", "run"]:
             return subprocess.CompletedProcess(
-                cmd, 0, json.dumps({"mode": "synth", "ok": True}), ""
+                cmd, 0, json.dumps({"mode": "pnr", "ok": True, "scope": "soc"}), ""
             )
         return subprocess.CompletedProcess(cmd, 1, "", "")
 
     monkeypatch.setattr(_local_build, "_have_local_toolchain", lambda: False)
     monkeypatch.setattr(_local_build.shutil, "which", lambda _: "/usr/bin/docker")
-    monkeypatch.setattr(_local_build, "_prepare_image", lambda image: None)
+    prepared = []
+    monkeypatch.setattr(
+        _local_build, "_prepare_image",
+        lambda image, platform: prepared.append(platform),
+    )
     monkeypatch.setattr(_local_bitstream.subprocess, "run", run)
-    _local_build.synth(design)
+    rep = _local_build.pnr(design)
     _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
     docker_runs = [c for c in runs if c[:2] == ["docker", "run"]]
     platforms = [c[c.index("--platform") + 1] for c in docker_runs]
     assert platforms == ["linux/arm64", "linux/arm64"]
+    assert prepared == ["linux/arm64"]
+    assert rep.platform == "linux/arm64"
+    assert json.loads(rep.to_json())["platform"] == "linux/arm64"
+    # An explicit argument wins over the environment.
+    _local_build.synth(design, platform="linux/amd64")
+    last = [c for c in runs if c[:2] == ["docker", "run"]][-1]
+    assert last[last.index("--platform") + 1] == "linux/amd64"
+
+
+def test_the_bitstream_summary_names_the_platform():
+    log = "Info: Max frequency for clock 'clk': 99.00 MHz (PASS at 50.00 MHz)\n"
+    summary = _local_bitstream.summarize_build(log, platform="linux/arm64")
+    assert "  platform: linux/arm64 (the cloud builds linux/amd64" in summary
+
+
+def test_platform_flags(monkeypatch):
+    for argv, cmd in (
+        (["synth", "d.py", "--platform", "linux/amd64"], "cmd_synth"),
+        (["pnr", "d.py", "--platform", "linux/amd64"], "cmd_pnr"),
+        (["run", "app.py", "--local", "--platform", "linux/amd64"], "cmd_run"),
+    ):
+        captured = {}
+        monkeypatch.setattr(_cli, cmd, lambda args: captured.update(a=args))
+        monkeypatch.setattr(sys, "argv", ["mrg", *argv])
+        _cli.main()
+        assert captured["a"].build_platform == "linux/amd64"
+    captured = {}
+    monkeypatch.setattr(_cli, "cmd_synth", lambda args: captured.update(a=args))
+    monkeypatch.setattr(sys, "argv", ["mrg", "synth", "d.py"])
+    _cli.main()
+    assert captured["a"].build_platform is None
 
 
 # -- mrg synth / pnr in Docker ---------------------------------------------------
@@ -252,12 +317,15 @@ def test_synth_pulls_only_a_missing_image_and_notes_on_stderr(
         _docker, "pull_image",
         lambda image, **kw: pulls.append((image, kw)),
     )
-    monkeypatch.setattr(_docker, "emulation_note", lambda: "it will be slow")
+    monkeypatch.setattr(
+        _docker, "emulation_note",
+        lambda platform: f"{platform} will be slow",
+    )
     monkeypatch.delenv("MRG_SANDBOX_IMAGE", raising=False)
-    _local_build._prepare_image(IMAGE)
+    _local_build._prepare_image(IMAGE, "linux/amd64")
     captured = capsys.readouterr()
     assert captured.out == ""  # stdout is the JSON report's
-    assert "it will be slow" in captured.err
+    assert "linux/amd64 will be slow" in captured.err
     assert asked == ["linux/amd64"]
     if present:
         assert pulls == []
@@ -301,14 +369,26 @@ def test_a_local_build_writes_there_and_prints_the_paths(
 
     def build(design, *, out_dir, **kw):
         used["out_dir"] = out_dir
+        seen.append(("build", kw["platform"]))
         out_dir.mkdir(parents=True)
         bit = out_dir / "design.bit"
         bit.write_bytes(b"bit")
         return _local_bitstream.LocalBitstream(bit, {}, "")
 
-    monkeypatch.setattr(_local_bitstream, "resolve_image", lambda: "sha256:img")
-    monkeypatch.setattr(_local_bitstream, "emulation_note", lambda: "EMULATED")
-    monkeypatch.setattr(_local_bitstream, "identity_placeholder", lambda image: [0])
+    monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/riscv64")
+    seen = []
+    monkeypatch.setattr(
+        _local_bitstream, "resolve_image",
+        lambda platform: seen.append(("resolve", platform)) or "sha256:img",
+    )
+    monkeypatch.setattr(
+        _local_bitstream, "emulation_note",
+        lambda platform: seen.append(("note", platform)) or "EMULATED",
+    )
+    monkeypatch.setattr(
+        _local_bitstream, "identity_placeholder",
+        lambda image, platform: seen.append(("probe", platform)) or [0],
+    )
     monkeypatch.setattr(_local_bitstream, "build_bitstream", build)
     monkeypatch.setattr(
         _app._client, "reserve_local_build",
@@ -321,6 +401,8 @@ def test_a_local_build_writes_there_and_prints_the_paths(
 
     out_dir = tmp_path / "build" / "my_design_v2"
     assert used["out_dir"] == out_dir.resolve()
+    assert seen == [(step, "linux/riscv64")
+                    for step in ("resolve", "note", "probe", "build")]
     text = capsys.readouterr().out
     assert "EMULATED" in text
     assert f"bitstream: {out_dir.resolve() / 'design.bit'}" in text
@@ -435,18 +517,30 @@ def _env(runs):
     return [cmd[i + 1] for i, part in enumerate(cmd) if part == "-e"]
 
 
-def test_the_gateware_timeout_defaults_long_and_is_forwarded(monkeypatch, tmp_path):
+def test_no_gateware_limit_unless_one_is_set(monkeypatch, tmp_path):
+    """Unset, the image would apply the cloud's 1800 s and 0 would time out at
+    once, so "no limit" is the largest value its subprocess.run accepts."""
     design, runs = _timeout_docker(monkeypatch, tmp_path)
-    _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
-    assert _local_bitstream.DEFAULT_BUILD_TIMEOUT > 1800
-    assert (
-        f"BUILD_TIMEOUT_SECONDS={_local_bitstream.DEFAULT_BUILD_TIMEOUT}"
-        in _env(runs)
-    )
+    no_limit = _local_bitstream.NO_BUILD_TIMEOUT
+    assert no_limit == (2**31 - 1) // 1000
+    for unset in (None, 0):
+        _local_bitstream.build_bitstream(
+            design, out_dir=tmp_path / "o", image="sha:x", build_timeout=unset
+        )
+        assert f"BUILD_TIMEOUT_SECONDS={no_limit}" in _env(runs)
     _local_bitstream.build_bitstream(
         design, out_dir=tmp_path / "o", image="sha:x", build_timeout=5400
     )
     assert "BUILD_TIMEOUT_SECONDS=5400" in _env(runs)
+    # Beyond what the image accepts: capped rather than crashing it.
+    _local_bitstream.build_bitstream(
+        design, out_dir=tmp_path / "o", image="sha:x", build_timeout=10**9
+    )
+    assert f"BUILD_TIMEOUT_SECONDS={no_limit}" in _env(runs)
+    with pytest.raises(ValueError):
+        _local_bitstream.build_bitstream(
+            design, out_dir=tmp_path / "o", image="sha:x", build_timeout=-1
+        )
 
 
 def test_a_timed_out_build_names_the_option(monkeypatch, tmp_path):
@@ -567,3 +661,21 @@ def test_a_poll_timeout_leaves_the_build_running(monkeypatch, cloud_app):
     )
     with pytest.raises(TimeoutError):
         cloud_app._program()
+
+
+def test_in_process_reports_this_machine_without_docker(monkeypatch):
+    import types
+
+    fake = types.ModuleType("mrg_build")
+
+    class _Rep:
+        def to_dict(self):
+            return {"mode": "synth", "ok": True}
+
+    fake.build = lambda **kw: _Rep()
+    monkeypatch.setitem(sys.modules, "mrg_build", fake)
+    monkeypatch.setattr(
+        _docker, "daemon_arch", lambda: pytest.fail("no docker in the image")
+    )
+    monkeypatch.setattr(_docker._platform, "machine", lambda: "aarch64")
+    assert _local_build.synth("d.py").platform == "linux/arm64"

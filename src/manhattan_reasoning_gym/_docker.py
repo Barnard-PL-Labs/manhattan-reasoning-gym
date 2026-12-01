@@ -8,12 +8,14 @@
   CPU emulation (an amd64 image on Apple silicon), which makes builds several
   times slower.
 
-``build_platform()`` is the single platform all local build containers run.
+``build_platform()`` picks the platform every local build container runs.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import platform as _platform
 import queue
 import re
 import subprocess
@@ -35,8 +37,9 @@ _LAYER_DONE = ("Pull complete", "Already exists", "Download complete")
 #: continues, so it only delays the first progress line).
 _SIZE_TIMEOUT = 10
 
-#: See ``build_platform()``.
-BUILD_PLATFORM = "linux/amd64"
+#: The platform the cloud builds on. A local build on it uses the same
+#: toolchain binaries, so its results match a cloud build's.
+CLOUD_PLATFORM = "linux/amd64"
 
 
 def _norm_arch(arch: str) -> str:
@@ -73,29 +76,59 @@ def _inspect_arch(image: str, platform: str | None = None) -> str | None:
     return _norm_arch(arch)
 
 
-def build_platform() -> str:
-    """The one platform every local build container runs (``linux/amd64``).
+def native_platform() -> str:
+    """``linux/<arch>`` of the machine Docker runs containers on.
 
-    ``mrg synth``/``mrg pnr`` and ``mrg run --local`` all pass it, so their
-    numbers come from the same toolchain binaries: amd64 and arm64 builds can
-    differ in placement, Fmax and bitstream. amd64 is what the cloud builds
-    on. Changing this one line switches every local build.
+    The daemon's architecture (what runs without emulation), else this
+    machine's, else ``linux/amd64``.
     """
-    return BUILD_PLATFORM
+    arch = daemon_arch()
+    if arch in ("amd64", "arm64"):
+        return f"linux/{arch}"
+    return machine_platform()
 
 
-def build_arch() -> str:
-    """CPU architecture of ``build_platform()`` (``amd64``)."""
-    return _norm_arch(build_platform().split("/")[1])
+def machine_platform() -> str:
+    """``linux/<arch>`` of this machine, without asking Docker."""
+    arch = _norm_arch(_platform.machine() or "")
+    return f"linux/{arch}" if arch in ("amd64", "arm64") else CLOUD_PLATFORM
 
 
-def emulation_note(arch: str | None = None) -> str | None:
-    """A one-line note if an ``arch`` container runs emulated on this machine.
+def build_platform(override: str | None = None) -> str:
+    """The platform local build containers run: synth, pnr and bitstream alike.
 
-    ``arch`` defaults to ``build_arch()``. None when it runs natively or the
-    daemon's architecture is unknown.
+    ``override`` (``App(build_platform=...)``, ``--platform``), else
+    ``$MRG_BUILD_PLATFORM``, else the native platform (``native_platform()``:
+    linux/arm64 on Apple silicon, linux/amd64 on x86). Native avoids CPU
+    emulation, but its toolchain binaries can place and route differently
+    from the cloud's, so Fmax and the bitstream can differ from a cloud
+    build. ``linux/amd64`` (``CLOUD_PLATFORM``) matches the cloud.
     """
-    arch = _norm_arch(arch or build_arch())
+    chosen = (override or os.environ.get("MRG_BUILD_PLATFORM") or "").strip()
+    if not chosen:
+        return native_platform()
+    if "/" not in chosen:
+        chosen = f"linux/{chosen}"
+    os_name, _, arch = chosen.partition("/")
+    return f"{os_name}/{_norm_arch(arch)}"
+
+
+def platform_label(platform: str) -> str:
+    """``platform`` with how it relates to the cloud build, for reports."""
+    if platform == CLOUD_PLATFORM:
+        return f"{platform} (same as the cloud build)"
+    return (
+        f"{platform} (the cloud builds {CLOUD_PLATFORM}; Fmax and the "
+        "bitstream can differ from a cloud build)"
+    )
+
+
+def emulation_note(platform: str) -> str | None:
+    """A one-line note if a ``platform`` container runs emulated on this machine.
+
+    None when it runs natively or the daemon's architecture is unknown.
+    """
+    arch = _norm_arch(platform.split("/")[-1])
     native = daemon_arch()
     if native is None or arch == native:
         return None

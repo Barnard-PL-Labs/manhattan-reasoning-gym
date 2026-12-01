@@ -20,6 +20,13 @@ from manhattan_reasoning_gym import _app, _client, _local_bitstream
 from manhattan_reasoning_gym._local_build import SandboxUnavailableError
 
 BIT = b"fake-bitstream" * 10
+
+
+@pytest.fixture(autouse=True)
+def _cloud_platform(monkeypatch):
+    """Pin the build platform: the native default asks Docker (tested in
+    test_local_build_ux)."""
+    monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/amd64")
 PATCHED = b"patched-bitstream" * 10
 
 
@@ -568,7 +575,7 @@ def _wire(
         manifest = {} if slot_id is None else {"slot_id": slot_id}
         return _local_bitstream.LocalBitstream(bit, manifest, "Build summary: x")
 
-    def patch(built, *, image, placeholder, slot_id, ip, mac):
+    def patch(built, *, image, placeholder, slot_id, ip, mac, platform=None):
         events.append(("patch", slot_id, ip, mac, image))
         if patch_exc:
             raise patch_exc
@@ -582,10 +589,13 @@ def _wire(
             raise upload_exc
         return {"status": "queued"}
 
-    monkeypatch.setattr(_local_bitstream, "resolve_image", lambda: "sha256:img")
-    monkeypatch.setattr(_local_bitstream, "emulation_note", lambda: None)
     monkeypatch.setattr(
-        _local_bitstream, "identity_placeholder", lambda image: placeholder
+        _local_bitstream, "resolve_image", lambda **kw: "sha256:img"
+    )
+    monkeypatch.setattr(_local_bitstream, "emulation_note", lambda platform: None)
+    monkeypatch.setattr(
+        _local_bitstream, "identity_placeholder",
+        lambda image, platform=None: placeholder,
     )
     monkeypatch.setattr(_client, "reserve_local_build", reserve)
     monkeypatch.setattr(_local_bitstream, "build_bitstream", build)

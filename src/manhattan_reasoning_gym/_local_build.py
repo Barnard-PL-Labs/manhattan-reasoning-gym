@@ -43,15 +43,22 @@ def _have_local_toolchain() -> bool:
 
 
 def synth(
-    design: str | Path, *, top: str | None = None, work: str | Path | None = None
+    design: str | Path,
+    *,
+    top: str | None = None,
+    work: str | Path | None = None,
+    platform: str | None = None,
 ) -> BuildReport:
     """Synthesis report for a design.py or design.v: resource util, fast, no timing.
 
     ``top`` is a plain-Verilog-only disambiguator (ignored for Amaranth
     designs) — only needed when the file has more than one module exposing
     the required Wishbone contract; the top module is otherwise auto-detected.
+
+    ``platform`` is the Docker platform to build on (see
+    ``_docker.build_platform``: default ``$MRG_BUILD_PLATFORM``, else native).
     """
-    return _build("synth", design, top=top, work=work)
+    return _build("synth", design, top=top, work=work, platform=platform)
 
 
 def pnr(
@@ -63,6 +70,7 @@ def pnr(
     timing_target_mhz: float | None = None,
     seed: int = 1,
     work: str | Path | None = None,
+    platform: str | None = None,
 ) -> BuildReport:
     """Full-SoC place-and-route report: Fmax, timing-met, SoC-wide util.
 
@@ -70,24 +78,27 @@ def pnr(
     ``sys_clk_mhz`` re-clocks the SoC (PLL output); ``timing_target_mhz`` is the
     constraint PnR optimizes against and ``timing_met`` is graded on, defaulting
     to the sys clock. ``target_mhz`` is a legacy alias that sets both — passing it
-    alongside either new knob is rejected by the toolchain.
+    alongside either new knob is rejected by the toolchain. ``platform`` is
+    as for ``synth``; the report's ``platform`` says which one ran.
     """
     return _build(
         "pnr", design, top=top, target_mhz=target_mhz, sys_clk_mhz=sys_clk_mhz,
         timing_target_mhz=timing_target_mhz, seed=seed, work=work,
+        platform=platform,
     )
 
 
 def _build(
     mode, design, *, top=None, target_mhz=None, sys_clk_mhz=None,
-    timing_target_mhz=None, seed=1, work=None,
+    timing_target_mhz=None, seed=1, work=None, platform=None,
 ) -> BuildReport:
     if _have_local_toolchain():
         return _build_in_process(
             mode, design, top, target_mhz, sys_clk_mhz, timing_target_mhz, seed, work
         )
     return _build_in_docker(
-        mode, design, top, target_mhz, sys_clk_mhz, timing_target_mhz
+        mode, design, top, target_mhz, sys_clk_mhz, timing_target_mhz,
+        platform=platform,
     )
 
 
@@ -101,11 +112,16 @@ def _build_in_process(
         sys_clk_mhz=sys_clk_mhz, timing_target_mhz=timing_target_mhz,
         seed=seed, work=work,
     )
-    return BuildReport.from_dict(rep.to_dict())
+    report = BuildReport.from_dict(rep.to_dict())
+    # Running in the image itself: it is whatever this machine is.
+    if report.platform is None:
+        report.platform = _docker.machine_platform()
+    return report
 
 
 def _build_in_docker(
-    mode, design, top=None, target_mhz=None, sys_clk_mhz=None, timing_target_mhz=None
+    mode, design, top=None, target_mhz=None, sys_clk_mhz=None,
+    timing_target_mhz=None, *, platform=None,
 ) -> BuildReport:
     if shutil.which("docker") is None:
         raise SandboxUnavailableError(
@@ -116,9 +132,10 @@ def _build_in_docker(
     if not design.exists():
         raise FileNotFoundError(f"design not found: {design}")
 
-    _prepare_image(_image())
+    platform = _docker.build_platform(platform)
+    _prepare_image(_image(), platform)
     cmd = [
-        "docker", "run", "--rm", "--platform", _docker.build_platform(),
+        "docker", "run", "--rm", "--platform", platform,
         "--network=none",
         "-v", f"{design.parent}:/work:ro",
         _image(), "mrg", mode, f"/work/{design.name}",
@@ -138,27 +155,30 @@ def _build_in_docker(
     out = proc.stdout.strip()
     if not out:
         raise SandboxUnavailableError(
-            f"sandbox image {_image()!r} could not run (rc={proc.returncode}). "
-            f"Is it built/pulled? {proc.stderr.strip()[-300:]}"
+            f"sandbox image {_image()!r} could not run for {platform} "
+            f"(rc={proc.returncode}). Is it built/pulled, and does it have a "
+            f"{platform} variant? (--platform / $MRG_BUILD_PLATFORM pick "
+            f"another, e.g. {_docker.CLOUD_PLATFORM}) "
+            f"{proc.stderr.strip()[-300:]}"
         )
     # `mrg synth/pnr` prints the JSON report even on a failed build (ok=False),
     # so parse stdout regardless of return code.
-    return BuildReport.from_dict(json.loads(out))
+    report = BuildReport.from_dict(json.loads(out))
+    report.platform = platform
+    return report
 
 
-def _prepare_image(image: str) -> None:
+def _prepare_image(image: str, platform: str) -> None:
     """Pull ``image`` if it isn't here yet, and warn if it will run emulated.
 
     Both go to stderr: stdout carries the JSON report. Without this,
     ``docker run`` pulls a missing image itself, silently, for minutes. An
-    image that is already here (for ``build_platform()``, the same platform
-    ``mrg run --local`` builds bitstreams on) is used as is: no pull, nothing
-    printed.
+    image that is already here for ``platform`` is used as is: no pull,
+    nothing printed.
     """
-    platform = _docker.build_platform()
     if not _docker.image_present(image, platform):
         # Best effort: if the pull fails, ``docker run`` below reports why.
         _docker.pull_image(image, platform=platform, stream=sys.stderr)
-    note = _docker.emulation_note()
+    note = _docker.emulation_note(platform)
     if note:
         _progress.note(note, stream=sys.stderr)

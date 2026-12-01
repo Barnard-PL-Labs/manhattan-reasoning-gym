@@ -9,9 +9,17 @@
   instead of a silent wait of a minute or more. Nothing is printed when the
   image is already current. `mrg synth`/`mrg pnr` now pull a missing image
   the same way (on stderr; stdout stays the JSON report).
-- When Docker will run the build image under emulation (the amd64 image on
-  Apple silicon), `mrg run --local` and `mrg synth`/`mrg pnr` print a one-line
-  note that the build will be slow.
+- Local builds (`mrg synth`, `mrg pnr`, `mrg run --local`) all run on one
+  build platform, by default this machine's native one (linux/arm64 on Apple
+  silicon, linux/amd64 on x86). `--platform`, `$MRG_BUILD_PLATFORM`,
+  `App(..., build_platform=...)` and `mrg.build.synth/pnr(..., platform=...)`
+  choose another; use linux/amd64 to match the cloud build exactly, since a
+  native arm64 build can give a different Fmax and bitstream. `synth`/`pnr`
+  reports have a `platform` field and the local build summary a `platform:`
+  line.
+- When the chosen platform isn't this machine's (amd64 on Apple silicon),
+  local builds print a one-line note that Docker emulates it and the build
+  will be slow.
 - The target FPGA is documented and reported: Lattice ECP5-5G
   `LFE5UM5G-85F-8BG381` (speed grade 8). `pnr` reports have a `part` field,
   the `mrg run --local` build summary has a `target:` line, and
@@ -20,11 +28,11 @@
   `--um5g-85k --package CABGA381 --speed 8` to match.
 - `mrg run --local --build-dir DIR`, `$MRG_BUILD_DIR` and
   `App(..., build_dir=DIR)` choose where a local build's output goes.
-- `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT` and
-  `App(..., build_timeout=SECONDS)` set how long a local build's gateware
-  stage may take (the image's `BUILD_TIMEOUT_SECONDS`). The local default is
-  2 hours (the cloud's 30 minutes was too short for large designs under
-  emulation), and a timed-out build's error names the option.
+- Local builds have no gateware time limit by default (the image's own
+  default is the cloud's 30 minutes, which large designs under emulation
+  exceeded). `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT`
+  and `App(..., build_timeout=SECONDS)` set one; a build that hits it says so
+  and names these options.
 
 ### Changed
 
@@ -36,11 +44,10 @@
 - Giving up on a build after `poll_timeout` no longer cancels it, matching
   the timeout's own message ("The build has NOT been cancelled and may still
   complete").
-- `mrg synth` and `mrg pnr` run the build image as linux/amd64, the platform
-  `mrg run --local` and the cloud build on. Before, they ran whatever variant
-  Docker picked (arm64 on Apple silicon once that variant exists), so `pnr`
-  timing could disagree with the bitstream actually built. One helper
-  (`_docker.build_platform()`) sets the platform for every local build.
+- `mrg run --local` builds natively by default; it used to always build
+  linux/amd64 (emulated on Apple silicon). `mrg synth`/`mrg pnr` now pass the
+  same explicit platform; before, they ran whatever variant Docker picked, so
+  `pnr` timing could disagree with the bitstream `mrg run --local` built.
 - `mrg run --local` writes its output to `./build/<app name>/` in the current
   directory instead of a temporary folder, replacing the previous build's
   files there, and prints the bitstream and folder paths when the build

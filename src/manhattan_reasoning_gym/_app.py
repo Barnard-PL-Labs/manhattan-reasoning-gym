@@ -190,11 +190,17 @@ class App:
         solve_cycle_counter: bool | None = None,
         build_dir: str | os.PathLike | None = None,
         build_timeout: int | None = None,
+        build_platform: str | None = None,
     ) -> None:
         self.name = name
+        # Docker platform a local build runs on. None takes
+        # $MRG_BUILD_PLATFORM, else this machine's native one (no emulation;
+        # Fmax and bitstream can differ from the cloud's linux/amd64 build).
+        # `mrg run --platform` sets it.
+        self.build_platform = build_platform
         # Seconds a local build's gateware stage (yosys + nextpnr) may take.
-        # None takes $MRG_BUILD_TIMEOUT, else the local default (2 hours; the
-        # cloud's is 30 minutes). `mrg run --build-timeout` sets it.
+        # None takes $MRG_BUILD_TIMEOUT, else no limit (the cloud allows 30
+        # minutes). `mrg run --build-timeout` sets it.
         _env_bt = os.environ.get("MRG_BUILD_TIMEOUT")
         self.build_timeout = build_timeout or (
             int(float(_env_bt)) if _env_bt else None
@@ -266,6 +272,7 @@ class App:
             api_key or os.environ.get("MRG_API_KEY") or _credentials.load(api_url) or ""
         )
         self._entrypoint: Callable | None = None
+        self._platform: str | None = None  # resolved by _program_local()
         self._programmed = session is not None
         self._connection: _transport.Transport | None = None
         _registry.append(self)
@@ -370,12 +377,13 @@ class App:
                 "mrg run --local builds a single design file; "
                 "sources/include_dir are not supported yet"
             )
-        from . import _local_bitstream
+        from . import _docker, _local_bitstream
 
-        image = _local_bitstream.resolve_image()
-        if note := _local_bitstream.emulation_note():
+        self._platform = _docker.build_platform(self.build_platform)
+        image = _local_bitstream.resolve_image(platform=self._platform)
+        if note := _local_bitstream.emulation_note(self._platform):
             print(f"[{self.name}] {note}", flush=True)
-        placeholder = _local_bitstream.identity_placeholder(image)
+        placeholder = _local_bitstream.identity_placeholder(image, self._platform)
         if placeholder is None:
             self._program_local_slot_first(image)
         else:
@@ -407,6 +415,7 @@ class App:
             image=image,
             solve_cycle_counter=self.solve_cycle_counter,
             build_timeout=self.build_timeout,
+            platform=self._platform,
         )
         if built.summary:
             print(f"[{self.name}] {built.summary}", flush=True)
@@ -447,6 +456,7 @@ class App:
                 built = _local_bitstream.patch_identity(
                     built, image=image, placeholder=placeholder,
                     slot_id=slot_id, ip=res["ip"], mac=res["mac"],
+                    platform=self._platform,
                 )
             self._print_build_output(built)
             _client.upload_bitstream(

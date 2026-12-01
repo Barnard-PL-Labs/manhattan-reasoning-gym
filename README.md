@@ -86,6 +86,9 @@ optimizes against and `timing_met` is graded on, defaulting to the sys clock;
 
 `synth` is the cheap "is it getting bigger?" signal (core-only util); `pnr`
 places & routes the full SoC for the truthful system-clock Fmax and timing.
+Both run on your machine's native Docker platform by default, which can give a
+different Fmax from the cloud's linux/amd64 build; `--platform linux/amd64`
+matches the cloud (see [Build platform](#build-platform-native-by-default)).
 
 ### Target FPGA
 
@@ -214,11 +217,32 @@ want the build log on your disk.
 
 It builds in the public toolchain image,
 `ghcr.io/manhattanreasoning/mrg-sandbox`, which carries the same build pipeline
-the cloud runs (`cloud_fpga_firmware.compiler`). The SDK pulls it for you
-(linux/amd64, the platform the cloud builds on); nothing to build first.
-`mrg synth`, `mrg pnr` and `mrg run --local` all run that same linux/amd64
-image, so `pnr` timing matches the bitstream you build. On Apple silicon Docker
-emulates amd64, and the SDK prints a one-line note that the build will be slow.
+the cloud runs (`cloud_fpga_firmware.compiler`). The SDK pulls it for you;
+nothing to build first.
+
+#### Build platform: native by default
+
+The image comes for linux/arm64 and linux/amd64. Local builds (`mrg synth`,
+`mrg pnr` and `mrg run --local` alike) run your machine's native platform:
+linux/arm64 on Apple silicon, linux/amd64 on x86. That avoids CPU emulation,
+which makes builds several times slower.
+
+**A native build can differ from the cloud's.** The cloud builds on
+linux/amd64, and the arm64 toolchain binaries can place and route a design
+differently, so a native arm64 build can report a different Fmax and produce a
+different bitstream from a cloud build of the same design. If you need
+results that match the cloud's exactly, build on linux/amd64. On Apple silicon
+that runs under emulation, and the SDK prints a one-line note that it will be
+slow. Choose the platform with:
+
+- `mrg synth|pnr|run --platform linux/amd64`
+- `$MRG_BUILD_PLATFORM=linux/amd64`
+- `App(..., build_platform="linux/amd64")` or
+  `mrg.build.pnr(..., platform="linux/amd64")`
+
+`synth`/`pnr` reports carry the platform they ran on as `platform`, and the
+`mrg run --local` build summary has a `platform:` line saying whether it
+matches the cloud build.
 
 ```bash
 mrg run --local examples/app.py
@@ -260,18 +284,17 @@ In Python, use `mrg.cloud.App(..., local=True)`. Notes:
 - Needs Docker. Set `$MRG_LOCAL_BUILD_IMAGE` to pin the image: a sha tag
   (`ghcr.io/manhattanreasoning/mrg-sandbox:<12-char commit>`), a digest, or a
   local tag (local tags are not pulled). The manifest records the digest used.
-  On Apple silicon the amd64 image runs under emulation, so builds are slower
-  than in the cloud.
+  An image without a variant for your build platform fails to run; pick
+  another with `--platform` (see above).
 - One local build in flight per user: the server answers a second job
   request with `402 build_in_flight`. With a flash-time-identity image two
   `mrg run --local` can build at once; the second waits (up to 10 minutes)
   for the first to finish flashing before it creates its job. If it gives up,
   the error says where the built bitstream is.
-- The gateware stage (yosys + nextpnr) may take up to 2 hours locally; the
-  cloud allows 30 minutes. If a big design, or a build under emulation, needs
-  longer, raise the limit with `mrg run --local --build-timeout SECONDS`,
-  `$MRG_BUILD_TIMEOUT` or `App(..., build_timeout=SECONDS)`. A timed-out build's
-  error names these.
+- Local builds have no time limit on the gateware stage (yosys + nextpnr); the
+  cloud allows 30 minutes. To set one, use `mrg run --local --build-timeout
+  SECONDS`, `$MRG_BUILD_TIMEOUT` or `App(..., build_timeout=SECONDS)`. A build
+  that hits it says so and names these options.
 - Single design file only (`--include-dir` / `--source` are not supported yet).
 
 ## Authentication (cloud only)
@@ -308,11 +331,13 @@ The shared `examples/design.py` is a tiny tunable multiply-accumulate; tweak its
 
 ```
 mrg login | logout
-mrg synth <design.py>                       # local synthesis report
+mrg synth <design.py> [--platform P]        # local synthesis report
 mrg pnr   <design.py> [--sys-clk-mhz N] [--timing-target-mhz N] [--target-mhz N]
+          [--platform P]
                                             # local full-SoC place & route
 mrg run   <file.py> [--no-program] [--session ID]  # reconnect to your session, no rebuild
 mrg run   <file.py> --local [--build-dir DIR] [--build-timeout SECONDS]
+                    [--platform linux/amd64|linux/arm64]
                                             # build on this machine (Docker), upload, then run
 mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter
 mrg status [SESSION] [--json]

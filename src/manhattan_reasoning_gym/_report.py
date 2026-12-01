@@ -68,6 +68,10 @@ class BuildReport:
     #: The FPGA part timing was computed for. Full-SoC (``scope="soc"``)
     #: reports always target ``FPGA_PART``; None for a core-only report.
     part: str | None = None
+    #: Docker platform the toolchain ran on (``linux/arm64``, ``linux/amd64``).
+    #: The cloud builds on linux/amd64; another platform's binaries can give a
+    #: different Fmax. Set by the SDK.
+    platform: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> BuildReport:
@@ -80,6 +84,7 @@ class BuildReport:
         part = d.get("part") or (FPGA_PART if scope == "soc" else None)
         return cls(
             mode=d["mode"], ok=d["ok"], scope=scope, part=part,
+            platform=d.get("platform"),
             fits=d.get("fits"), fmax_mhz=d.get("fmax_mhz"),
             sys_clk_mhz=d.get("sys_clk_mhz"),
             target_mhz=d.get("target_mhz"), timing_met=d.get("timing_met"),

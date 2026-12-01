@@ -57,10 +57,12 @@ from ._report import FPGA_PART_DESCRIPTION
 
 DEFAULT_LOCAL_BUILD_IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
 DEFAULT_SYS_CLK_FREQ = 50_000_000
-#: Seconds the gateware stage may take in a local build (the image's
-#: ``BUILD_TIMEOUT_SECONDS``; the cloud uses 1800). Longer locally: a laptop,
-#: and above all one emulating amd64, can take several times as long.
-DEFAULT_BUILD_TIMEOUT = 7200
+#: "No limit" for the gateware stage (``BUILD_TIMEOUT_SECONDS``). Left unset,
+#: the image applies the cloud's 1800 s; 0 times out at once. The image hands
+#: the value to ``subprocess.run(timeout=...)``, whose poll() takes at most
+#: 2**31-1 ms, so this (~24.8 days) is the largest value it accepts; one more
+#: second raises OverflowError.
+NO_BUILD_TIMEOUT = 2_147_483
 
 #: Size of the identity ROM: one DP16KD block in 512 x 36 mode.
 IDENTITY_WORDS = 512
@@ -218,16 +220,17 @@ def _from_registry(image: str) -> bool:
     return "/" in image and not image.startswith("sha256:")
 
 
-def _image_digest(image: str, stream: TextIO | None = None) -> str:
-    # A registry image is pulled (for amd64) every time: cheap when it is
+def _image_digest(
+    image: str, stream: TextIO | None = None, platform: str | None = None
+) -> str:
+    # A registry image is pulled (for the build platform) every time: cheap when it is
     # current, and it keeps ``latest`` meaning latest. Offline, a copy that is
     # already here is used as is. The pull is silent unless it downloads
     # something; then it says what and how big, and shows progress.
     pull_error = ""
     if _from_registry(image):
-        pull = _docker.pull_image(
-            image, platform=_docker.build_platform(), stream=stream
-        )
+        platform = _docker.build_platform(platform)
+        pull = _docker.pull_image(image, platform=platform, stream=stream)
         if pull.returncode != 0:
             pull_error = (pull.stderr or pull.stdout).strip()[-300:]
     proc = subprocess.run(
@@ -240,26 +243,29 @@ def _image_digest(image: str, stream: TextIO | None = None) -> str:
         raise SandboxUnavailableError(
             f"local build image {image!r} is not available{why}. It is the "
             "public toolchain image: docker pull --platform "
-            f"{_docker.build_platform()} "
+            f"{_docker.build_platform(platform)} "
             f"{DEFAULT_LOCAL_BUILD_IMAGE} (or set $MRG_LOCAL_BUILD_IMAGE to "
             "another tag or digest)."
         )
     return digest
 
 
-def resolve_image(stream: TextIO | None = None) -> str:
+def resolve_image(
+    stream: TextIO | None = None, platform: str | None = None
+) -> str:
     """Digest of the local build image (``$MRG_LOCAL_BUILD_IMAGE``).
 
     Every container in one ``mrg run --local`` runs this digest, so a re-tag
     mid-run can't mix two toolchains. Pull progress, if any, goes to ``stream``.
+    ``platform`` is the build platform (``_docker.build_platform``).
     """
     _require_docker()
-    return _image_digest(_image(), stream)
+    return _image_digest(_image(), stream, platform)
 
 
-def emulation_note() -> str | None:
-    """One line saying the build will be slow, if Docker emulates its platform."""
-    return _docker.emulation_note()
+def emulation_note(platform: str | None = None) -> str | None:
+    """One line saying the build will be slow, if Docker emulates ``platform``."""
+    return _docker.emulation_note(_docker.build_platform(platform))
 
 
 def _source_revision(design_dir: Path) -> str | None:
@@ -301,7 +307,9 @@ def parse_identity_hex(text: str) -> list[int]:
     return words
 
 
-def identity_placeholder(image: str) -> list[int] | None:
+def identity_placeholder(
+    image: str, platform: str | None = None
+) -> list[int] | None:
     """The image's identity placeholder, or None for a build-time-identity image.
 
     ``image`` is a digest from ``resolve_image``. A flash-time-identity image
@@ -310,8 +318,8 @@ def identity_placeholder(image: str) -> list[int] | None:
     """
     proc = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", _docker.build_platform(),
-            "--network=none",
+            "docker", "run", "--rm",
+            "--platform", _docker.build_platform(platform), "--network=none",
             "--entrypoint", "/bin/sh", image, "-c", _PROBE_SCRIPT,
         ],
         capture_output=True, text=True,
@@ -383,6 +391,7 @@ def patch_identity(
     slot_id: int,
     ip: str,
     mac: str,
+    platform: str | None = None,
 ) -> LocalBitstream:
     """Write a build slot's identity into a flash-time-identity bitstream.
 
@@ -401,8 +410,8 @@ def patch_identity(
     patched = out_dir / f"design.slot{slot_id}.bit"
     proc = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", _docker.build_platform(),
-            "--network=none",
+            "docker", "run", "--rm",
+            "--platform", _docker.build_platform(platform), "--network=none",
             "--entrypoint", "/bin/bash",
             "-v", f"{out_dir}:/output",
             image, "-c", _PATCH_SCRIPT, "patch",
@@ -441,13 +450,17 @@ def build_bitstream(
     image: str | None = None,
     solve_cycle_counter: bool = False,
     build_timeout: int | None = None,
+    platform: str | None = None,
 ) -> LocalBitstream:
     """Build ``design`` into ``out_dir``.
 
-    ``build_timeout`` caps the gateware stage (yosys + nextpnr), in seconds:
-    the image's ``BUILD_TIMEOUT_SECONDS``. None takes
-    ``DEFAULT_BUILD_TIMEOUT``, longer than the cloud's 30 minutes because a
-    local machine (especially one emulating amd64) can be much slower.
+    ``build_timeout`` caps the gateware stage (yosys + nextpnr), in seconds
+    (the image's ``BUILD_TIMEOUT_SECONDS``). None or 0 means no limit: the
+    image's own default is the cloud's 30 minutes, so the SDK sends
+    ``NO_BUILD_TIMEOUT``, the largest value the image accepts.
+
+    ``platform`` is the Docker platform to build on (``_docker.build_platform``:
+    default ``$MRG_BUILD_PLATFORM``, else native). The summary names it.
 
     ``slot_id`` is the build slot to bake in as ``FPGA_ID`` for a
     build-time-identity image; leave it None for a flash-time-identity image
@@ -472,15 +485,15 @@ def build_bitstream(
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     clear_outputs(out_dir)
-    digest = image or _image_digest(_image())
+    platform = _docker.build_platform(platform)
+    digest = image or _image_digest(_image(), platform=platform)
     clk = sys_clk_freq or DEFAULT_SYS_CLK_FREQ
-    timeout = int(build_timeout or DEFAULT_BUILD_TIMEOUT)
-    if timeout <= 0:
-        raise ValueError(f"build_timeout must be positive, got {build_timeout}")
+    if build_timeout is not None and build_timeout < 0:
+        raise ValueError(f"build_timeout must not be negative, got {build_timeout}")
+    timeout = min(int(build_timeout or NO_BUILD_TIMEOUT), NO_BUILD_TIMEOUT)
 
     cmd = [
-        "docker", "run", "--rm", "--platform", _docker.build_platform(),
-        "--network=none",
+        "docker", "run", "--rm", "--platform", platform, "--network=none",
         "--entrypoint", "/bin/sh",
         "-e", f"BUILD_TIMEOUT_SECONDS={timeout}",
         *(["-e", "MRG_SOLVE_CYCLE_COUNTER=1"] if solve_cycle_counter else []),
@@ -493,7 +506,7 @@ def build_bitstream(
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     bit = out_dir / "design.bit"
-    summary = build_summary(out_dir)
+    summary = build_summary(out_dir, platform)
     log = proc.stdout + proc.stderr
     if summary:
         log += ("\n" if log and not log.endswith("\n") else "") + summary + "\n"
@@ -611,7 +624,9 @@ def _stage_times(timeline: str) -> list[tuple[str, float]]:
     return out
 
 
-def summarize_build(litex_log: str, timeline: str = "") -> str:
+def summarize_build(
+    litex_log: str, timeline: str = "", platform: str | None = None
+) -> str:
     """Timing and utilisation summary from a build's nextpnr log and timeline.
 
     Uses the *last* utilisation and Fmax reports in the log -- nextpnr prints
@@ -624,6 +639,8 @@ def summarize_build(litex_log: str, timeline: str = "") -> str:
     if not (fmax or util):
         return ""
     parts = ["Build summary:", f"  target: {FPGA_PART_DESCRIPTION}"]
+    if platform:
+        parts.append(f"  platform: {_docker.platform_label(platform)}")
     # Pipeline stages are top-level names; the tool shims time the tools
     # inside a stage as "<stage>/<tool>".
     times = _stage_times(timeline)
@@ -652,7 +669,7 @@ def summarize_build(litex_log: str, timeline: str = "") -> str:
     return "\n".join(parts)
 
 
-def build_summary(out_dir: Path) -> str:
+def build_summary(out_dir: Path, platform: str | None = None) -> str:
     """``summarize_build`` over the logs a build copied into ``out_dir``."""
     log = out_dir / "litex.log"
     if not log.exists():
@@ -661,4 +678,5 @@ def build_summary(out_dir: Path) -> str:
     return summarize_build(
         log.read_text(errors="replace"),
         timeline.read_text(errors="replace") if timeline.exists() else "",
+        platform,
     )

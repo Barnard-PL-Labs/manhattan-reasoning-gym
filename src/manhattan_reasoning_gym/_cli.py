@@ -226,6 +226,12 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.transport = args.transport
     if getattr(args, "local", False):
         app.local = True
+    if getattr(args, "build_dir", None) is not None:
+        app.build_dir = args.build_dir
+    if getattr(args, "build_timeout", None) is not None:
+        app.build_timeout = args.build_timeout
+    if getattr(args, "build_platform", None) is not None:
+        app.build_platform = args.build_platform
     if args.api_url:
         app.api_url = args.api_url
     if args.api_key:
@@ -818,11 +824,13 @@ def cmd_admin(args: argparse.Namespace) -> None:
 
 def _local_report(mode: str, args: argparse.Namespace) -> None:
     """Run a local synth/pnr build and print the JSON report on stdout."""
-    from . import _local_build
+    from . import _docker, _local_build
 
     try:
         if mode == "synth":
-            rep = _local_build.synth(args.design, top=args.top)
+            rep = _local_build.synth(
+                args.design, top=args.top, platform=args.build_platform
+            )
         else:
             rep = _local_build.pnr(
                 args.design,
@@ -830,11 +838,21 @@ def _local_report(mode: str, args: argparse.Namespace) -> None:
                 target_mhz=args.target_mhz,
                 sys_clk_mhz=args.sys_clk_mhz,
                 timing_target_mhz=args.timing_target_mhz,
+                platform=args.build_platform,
             )
-    except _local_build.SandboxUnavailableError as exc:
+    except (
+        _local_build.SandboxUnavailableError, _docker.NoPlatformVariantError
+    ) as exc:
         sys.exit(f"error: {exc}")
     print(rep.to_json())
     sys.exit(0 if rep.ok else 1)
+
+
+_PLATFORM_HELP = (
+    "Docker platform for the local build, e.g. linux/amd64 to match the cloud "
+    "build exactly (default: $MRG_BUILD_PLATFORM, else this machine's native "
+    "platform, whose Fmax and bitstream can differ from the cloud's)"
+)
 
 
 def cmd_synth(args: argparse.Namespace) -> None:
@@ -908,6 +926,17 @@ def main() -> None:
                        help="build the bitstream on this machine (Docker, pinned "
                             "build image) and upload it, instead of building on "
                             "the server")
+    run_p.add_argument("--build-dir", default=None, dest="build_dir",
+                       metavar="DIR",
+                       help="with --local: where to put design.bit and the "
+                            "build logs (default: $MRG_BUILD_DIR, else "
+                            "./build/<app name>/)")
+    run_p.add_argument("--build-timeout", type=lambda s: int(float(s)),
+                       default=None, dest="build_timeout", metavar="SECONDS",
+                       help="with --local: how long the gateware stage may "
+                            "take (default: $MRG_BUILD_TIMEOUT, else no limit)")
+    run_p.add_argument("--platform", default=None, dest="build_platform",
+                       metavar="PLATFORM", help=_PLATFORM_HELP)
     run_p.add_argument("--no-program", action="store_true", dest="no_program",
                        help="skip programming: reconnect to the session you "
                             "hold (its board already has the design)")
@@ -942,6 +971,9 @@ def main() -> None:
         "Wishbone contract — otherwise auto-detected",
     )
 
+    synth_p.add_argument("--platform", default=None, dest="build_platform",
+                         metavar="PLATFORM", help=_PLATFORM_HELP)
+
     # pnr <design.py|design.v>  — local, no cloud
     pnr_p = sub.add_parser(
         "pnr", help="local full-SoC place-and-route report (Fmax/timing/util)"
@@ -955,6 +987,8 @@ def main() -> None:
         "only needed when the file has more than one module exposing the "
         "Wishbone contract — otherwise auto-detected",
     )
+    pnr_p.add_argument("--platform", default=None, dest="build_platform",
+                       metavar="PLATFORM", help=_PLATFORM_HELP)
     pnr_p.add_argument("--target-mhz", type=float, default=None, dest="target_mhz",
                        help="legacy alias: sets both the SoC clock and timing target")
     pnr_p.add_argument("--sys-clk-mhz", type=float, default=None, dest="sys_clk_mhz",

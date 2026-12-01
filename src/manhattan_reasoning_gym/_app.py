@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import shlex
 import signal
 import sys
-import tempfile
 import threading
 import time
 import warnings
@@ -187,8 +188,27 @@ class App:
         transport: str | None = None,
         local: bool = False,
         solve_cycle_counter: bool | None = None,
+        build_dir: str | os.PathLike | None = None,
+        build_timeout: int | None = None,
+        build_platform: str | None = None,
     ) -> None:
         self.name = name
+        # Docker platform a local build runs on. None takes
+        # $MRG_BUILD_PLATFORM, else this machine's native one (no emulation;
+        # Fmax and bitstream can differ from the cloud's linux/amd64 build).
+        # `mrg run --platform` sets it.
+        self.build_platform = build_platform
+        # Seconds a local build's gateware stage (yosys + nextpnr) may take.
+        # None takes $MRG_BUILD_TIMEOUT, else no limit (the cloud allows 30
+        # minutes). `mrg run --build-timeout` sets it.
+        _env_bt = os.environ.get("MRG_BUILD_TIMEOUT")
+        self.build_timeout = build_timeout or (
+            int(float(_env_bt)) if _env_bt else None
+        )
+        # Where a local build (`local=True`) writes design.bit, manifest.json
+        # and its logs. None takes $MRG_BUILD_DIR, else ./build/<name>/ under
+        # the current directory; see local_build_dir().
+        self.build_dir = build_dir
         # Build the SoC with the FPSAT solve-cycle counter (words 10-11 answered
         # by the SoC; see solve_cycles()). Off by default; falls back to
         # $MRG_SOLVE_CYCLE_COUNTER, and `mrg run --solve-cycle-counter` sets it.
@@ -252,6 +272,7 @@ class App:
             api_key or os.environ.get("MRG_API_KEY") or _credentials.load(api_url) or ""
         )
         self._entrypoint: Callable | None = None
+        self._platform: str | None = None  # resolved by _program_local()
         self._programmed = session is not None
         self._connection: _transport.Transport | None = None
         _registry.append(self)
@@ -356,14 +377,35 @@ class App:
                 "mrg run --local builds a single design file; "
                 "sources/include_dir are not supported yet"
             )
-        from . import _local_bitstream
+        from . import _docker, _local_bitstream
 
-        image = _local_bitstream.resolve_image()
-        placeholder = _local_bitstream.identity_placeholder(image)
+        # The image may lack this machine's platform (a custom amd64-only
+        # $MRG_LOCAL_BUILD_IMAGE): the native default then falls back to one
+        # it has, and an explicit choice fails listing what it has.
+        self._platform, line = _docker.resolve_build_platform(
+            _local_bitstream.image_name(), self.build_platform
+        )
+        if line:
+            print(f"[{self.name}] {line}", flush=True)
+        image = _local_bitstream.resolve_image(platform=self._platform)
+        placeholder = _local_bitstream.identity_placeholder(image, self._platform)
         if placeholder is None:
             self._program_local_slot_first(image)
         else:
             self._program_local_build_first(image, placeholder)
+
+    def local_build_dir(self) -> Path:
+        """The folder a local build writes into.
+
+        ``build_dir`` if given, else ``$MRG_BUILD_DIR``, else
+        ``./build/<name>/`` in the current directory. Each build replaces the
+        previous build's files there (``design.bit``, ``manifest.json``,
+        ``build.log``, ``litex.log``, ...) and leaves anything else alone.
+        """
+        chosen = self.build_dir or os.environ.get("MRG_BUILD_DIR")
+        if chosen:
+            return Path(chosen).expanduser().resolve()
+        return (Path.cwd() / "build" / _dir_name(self.name)).resolve()
 
     def _local_build(self, out_dir: Path, image: str, slot_id: int | None):
         from . import _local_bitstream
@@ -377,15 +419,25 @@ class App:
             top=self.top,
             image=image,
             solve_cycle_counter=self.solve_cycle_counter,
+            build_timeout=self.build_timeout,
+            platform=self._platform,
         )
         if built.summary:
             print(f"[{self.name}] {built.summary}", flush=True)
         return built
 
+    def _print_build_output(self, built) -> None:
+        print(
+            f"[{self.name}] bitstream: {built.path}\n"
+            f"[{self.name}] build output (manifest, build.log, litex.log): "
+            f"{built.path.parent}",
+            flush=True,
+        )
+
     def _program_local_build_first(self, image: str, placeholder: list[int]) -> None:
         from . import _local_bitstream
 
-        out_dir = Path(tempfile.mkdtemp(prefix="mrg-local-"))
+        out_dir = self.local_build_dir()
         print(
             f"[{self.name}] building locally (no board reserved until the "
             f"build finishes). Output: {out_dir}",
@@ -409,7 +461,9 @@ class App:
                 built = _local_bitstream.patch_identity(
                     built, image=image, placeholder=placeholder,
                     slot_id=slot_id, ip=res["ip"], mac=res["mac"],
+                    platform=self._platform,
                 )
+            self._print_build_output(built)
             _client.upload_bitstream(
                 job_id, built.path, built.manifest, self.api_key, self.api_url
             )
@@ -433,7 +487,7 @@ class App:
                     "$MRG_LOCAL_BUILD_IMAGE, or docker pull --platform "
                     "linux/amd64 ghcr.io/manhattanreasoning/mrg-sandbox:latest)."
                 )
-            out_dir = Path(tempfile.mkdtemp(prefix=f"mrg-local-{job_id[:8]}-"))
+            out_dir = self.local_build_dir()
             print(
                 f"[{self.name}] reserved build slot {slot_id} "
                 f"(IP {res['ip']}); building locally, upload due by "
@@ -441,6 +495,7 @@ class App:
                 flush=True,
             )
             built = self._local_build(out_dir, image, slot_id)
+            self._print_build_output(built)
             try:
                 _client.upload_bitstream(
                     job_id, built.path, built.manifest, self.api_key, self.api_url
@@ -470,12 +525,17 @@ class App:
                 timeout=self.poll_timeout,
                 on_poll=bar.update,
             )
-        except BaseException:
+        except TimeoutError:
+            # poll_job's message says the build was NOT cancelled and gives
+            # its id: the server keeps building, and it may still complete.
             bar.abort()
-            try:
-                _client.cancel_job(job_id, self.api_key, self.api_url)
-            except Exception:
-                pass
+            raise
+        except BaseException:
+            # Ctrl-C, or anything else that ends the wait: cancel the job so
+            # it doesn't keep building (and holding a board) for nobody, and
+            # say so either way.
+            bar.abort()
+            _cancel_abandoned_job(self.name, job_id, self.api_key, self.api_url)
             raise
         session_id = job.get("session_id")
         if not session_id:
@@ -644,6 +704,12 @@ class App:
             self._connection = None
 
 
+def _dir_name(name: str) -> str:
+    """``name`` as a single, safe folder name (``./build/<name>/``)."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return safe or "app"
+
+
 #: After a local build, how long to keep asking for a job while the server
 #: says "not now", and how often. The bitstream is already built, so waiting
 #: a while beats throwing it away.
@@ -687,6 +753,44 @@ def _reserve_after_build(
             flush=True,
         )
         time.sleep(_RESERVE_RETRY_EVERY)
+
+
+@contextlib.contextmanager
+def _sigint_shielded():
+    """Ignore Ctrl-C for the duration (main thread only), so a second press
+    cannot abort a cleanup request halfway."""
+    orig = None
+    if threading.current_thread() is threading.main_thread():
+        try:
+            orig = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except (ValueError, TypeError):
+            orig = None
+    try:
+        yield
+    finally:
+        if orig is not None:
+            signal.signal(signal.SIGINT, orig)
+
+
+def _cancel_abandoned_job(name: str, job_id: str, api_key: str, api_url: str) -> None:
+    """Cancel a job this client stopped waiting for, and tell the user.
+
+    If the cancel request fails, say the build is still running on the server
+    and how to cancel it.
+    """
+    try:
+        with _sigint_shielded():
+            _client.cancel_job(job_id, api_key, api_url)
+    except Exception as exc:
+        print(
+            f"[{name}] could not cancel build {job_id} ({exc}); it is still "
+            f"running on the server. Cancel it with: mrg cancel {job_id}",
+            file=sys.stderr, flush=True,
+        )
+        return
+    print(f"[{name}] cancelled build {job_id} on the server", file=sys.stderr,
+          flush=True)
 
 
 def _cancel_quietly(job_id: str, api_key: str, api_url: str) -> None:

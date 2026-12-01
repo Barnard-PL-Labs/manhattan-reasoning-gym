@@ -1,5 +1,63 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Local builds say when they pull the build image: which image, its
+  compressed size (about 1.7 GB for the sandbox image) and a live layer count,
+  instead of a silent wait of a minute or more. Nothing is printed when the
+  image is already current. `mrg synth`/`mrg pnr` now pull a missing image
+  the same way (on stderr; stdout stays the JSON report).
+- Local builds (`mrg synth`, `mrg pnr`, `mrg run --local`) all run on one
+  build platform, by default this machine's native one (linux/arm64 on Apple
+  silicon, linux/amd64 on x86). `--platform`, `$MRG_BUILD_PLATFORM`,
+  `App(..., build_platform=...)` and `mrg.build.synth/pnr(..., platform=...)`
+  choose another; use linux/amd64 to match the cloud build exactly, since a
+  native arm64 build can give a different Fmax and bitstream. `synth`/`pnr`
+  reports have a `platform` field and the local build summary a `platform:`
+  line.
+- When the chosen platform isn't this machine's (amd64 on Apple silicon),
+  local builds print a one-line note that Docker emulates it and the build
+  will be slow.
+- A build image with no variant for the build platform is caught before the
+  build: the native default falls back to a platform the image has (the
+  cloud's linux/amd64 first) and says so; an explicitly chosen platform fails
+  with a message listing the image's platforms. A variant only in the
+  registry is pulled as before.
+- The target FPGA is documented and reported: Lattice ECP5-5G
+  `LFE5UM5G-85F-8BG381` (speed grade 8). `pnr` reports have a `part` field,
+  the `mrg run --local` build summary has a `target:` line, and
+  `mrg.build.FPGA_PART` / `FPGA_SPEED_GRADE` / `FPGA_PART_DESCRIPTION` hold it.
+  nextpnr's default speed grade 6 gives much lower Fmax; use
+  `--um5g-85k --package CABGA381 --speed 8` to match.
+- `mrg run --local --build-dir DIR`, `$MRG_BUILD_DIR` and
+  `App(..., build_dir=DIR)` choose where a local build's output goes.
+- Local builds have no gateware time limit by default (the image's own
+  default is the cloud's 30 minutes, which large designs under emulation
+  exceeded). `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT`
+  and `App(..., build_timeout=SECONDS)` set one; a build that hits it says so
+  and names these options.
+
+### Changed
+
+- Ctrl-C while waiting for a cloud build now says what happened to the job:
+  "cancelled build <id> on the server", or, if the cancel request fails,
+  that the build is still running and `mrg cancel <id>` stops it. The cancel
+  request ignores a second Ctrl-C so it can't be cut short. (The SDK already
+  sent the cancel, silently, and swallowed any error.)
+- Giving up on a build after `poll_timeout` no longer cancels it, matching
+  the timeout's own message ("The build has NOT been cancelled and may still
+  complete").
+- `mrg run --local` builds natively by default; it used to always build
+  linux/amd64 (emulated on Apple silicon). `mrg synth`/`mrg pnr` now pass the
+  same explicit platform; before, they ran whatever variant Docker picked, so
+  `pnr` timing could disagree with the bitstream `mrg run --local` built.
+- `mrg run --local` writes its output to `./build/<app name>/` in the current
+  directory instead of a temporary folder, replacing the previous build's
+  files there, and prints the bitstream and folder paths when the build
+  finishes.
+
 ## 0.5.2
 
 ### Fixed

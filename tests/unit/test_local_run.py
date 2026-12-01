@@ -20,6 +20,13 @@ from manhattan_reasoning_gym import _app, _client, _local_bitstream
 from manhattan_reasoning_gym._local_build import SandboxUnavailableError
 
 BIT = b"fake-bitstream" * 10
+
+
+@pytest.fixture(autouse=True)
+def _cloud_platform(monkeypatch):
+    """Pin the build platform: the native default asks Docker (tested in
+    test_local_build_ux)."""
+    monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/amd64")
 PATCHED = b"patched-bitstream" * 10
 
 
@@ -142,13 +149,17 @@ def _fake_docker(
     digest="sha256:img",
     litex_log=None,
     pull_rc=0,
+    result=None,
 ):
     calls = []
 
+    def fake_pull(image, *, platform=None, stream=None):
+        cmd = ["docker", "pull", "--platform", platform, image]
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, pull_rc, "pull denied", "")
+
     def fake_run(cmd, capture_output=True, text=True):
         calls.append(cmd)
-        if cmd[:2] == ["docker", "pull"]:
-            return subprocess.CompletedProcess(cmd, pull_rc, "", "pull denied")
         if cmd[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0 if digest else 1, digest, "")
         if cmd[:2] == ["git", "-C"]:
@@ -159,6 +170,8 @@ def _fake_docker(
             )
             if write_bit:
                 (Path(out) / "design.bit").write_bytes(BIT)
+            if result is not None:
+                (Path(out) / "result.json").write_text(json.dumps(result))
             if litex_log is not None:
                 (Path(out) / "litex.log").write_text(litex_log)
                 (Path(out) / "stage_timeline.jsonl").write_text(TIMELINE)
@@ -167,6 +180,7 @@ def _fake_docker(
 
     monkeypatch.setattr(_local_bitstream.shutil, "which", lambda _: "/usr/bin/docker")
     monkeypatch.setattr(_local_bitstream.subprocess, "run", fake_run)
+    monkeypatch.setattr(_local_bitstream._docker, "pull_image", fake_pull)
     return calls
 
 
@@ -273,6 +287,8 @@ def test_summary_uses_the_final_reports_and_skips_unused_resources():
     text = _local_bitstream.summarize_build(LITEX_LOG, TIMELINE)
     assert text.splitlines() == [
         "Build summary:",
+        "  target: Lattice ECP5-5G LFE5UM5G-85F, speed grade 8, CABGA381 "
+        "(LFE5UM5G-85F-8BG381)",
         "  stages: export_design 4s, build_gateware 5m20s (total 5m24s)",
         "  tools: yosys 1m40s",
         "  timing:",
@@ -559,7 +575,7 @@ def _wire(
         manifest = {} if slot_id is None else {"slot_id": slot_id}
         return _local_bitstream.LocalBitstream(bit, manifest, "Build summary: x")
 
-    def patch(built, *, image, placeholder, slot_id, ip, mac):
+    def patch(built, *, image, placeholder, slot_id, ip, mac, platform=None):
         events.append(("patch", slot_id, ip, mac, image))
         if patch_exc:
             raise patch_exc
@@ -573,9 +589,16 @@ def _wire(
             raise upload_exc
         return {"status": "queued"}
 
-    monkeypatch.setattr(_local_bitstream, "resolve_image", lambda: "sha256:img")
     monkeypatch.setattr(
-        _local_bitstream, "identity_placeholder", lambda image: placeholder
+        _local_bitstream, "resolve_image", lambda **kw: "sha256:img"
+    )
+    monkeypatch.setattr(
+        _local_bitstream._docker, "resolve_build_platform",
+        lambda image, override=None: ("linux/amd64", None),
+    )
+    monkeypatch.setattr(
+        _local_bitstream, "identity_placeholder",
+        lambda image, platform=None: placeholder,
     )
     monkeypatch.setattr(_client, "reserve_local_build", reserve)
     monkeypatch.setattr(_local_bitstream, "build_bitstream", build)
@@ -763,13 +786,12 @@ def test_build_with_the_counter_asks_the_pipeline_and_records_the_clock(
 ):
     design = tmp_path / "design.py"
     design.write_text("# design\n")
-    calls = _fake_docker(monkeypatch)
-    out = tmp_path / "out"
-    out.mkdir()
     # What the image's pipeline leaves next to the bitstream.
-    (out / "result.json").write_text(
-        json.dumps({"design_clock_hz": 59_999_400.0, "solve_cycle_counter": True})
+    calls = _fake_docker(
+        monkeypatch,
+        result={"design_clock_hz": 59_999_400.0, "solve_cycle_counter": True},
     )
+    out = tmp_path / "out"
 
     built = _local_bitstream.build_bitstream(
         design, out_dir=out, sys_clk_freq=60_000_000, solve_cycle_counter=True

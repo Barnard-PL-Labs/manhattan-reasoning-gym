@@ -27,6 +27,19 @@ _REPORT = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_image_prep(monkeypatch):
+    """Pulling and the emulation check are tested in test_local_build_ux."""
+    monkeypatch.setattr(
+        _local_build, "_prepare_image", lambda image, platform, line=None: None
+    )
+    monkeypatch.setattr(
+        _local_build._docker, "resolve_build_platform",
+        lambda image, override=None: (override or "linux/amd64", None),
+    )
+    monkeypatch.setenv("MRG_BUILD_PLATFORM", "linux/amd64")
+
+
 def test_in_process_backend_when_toolchain_present(monkeypatch):
     """mrg_build importable => run in-process, return a BuildReport."""
     calls = {}
@@ -90,6 +103,8 @@ def test_docker_backend_when_toolchain_absent(monkeypatch, tmp_path):
     rep = _local_build.pnr(design, target_mhz=100)
     assert isinstance(rep, BuildReport) and rep.fmax_mhz == 110.0 and rep.scope == "soc"
     assert seen["cmd"][0] == "docker" and "pnr" in seen["cmd"]
+    # The same platform mrg run --local builds bitstreams on.
+    assert seen["cmd"][seen["cmd"].index("--platform") + 1] == "linux/amd64"
     assert "--target-mhz" in seen["cmd"] and "100" in seen["cmd"]
     # New flags aren't forwarded unless set — the pinned image may predate them.
     assert "--sys-clk-mhz" not in seen["cmd"]

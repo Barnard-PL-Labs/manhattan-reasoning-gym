@@ -392,12 +392,16 @@ class App:
         if not self.peripherals:
             return
         try:
-            offered = _client.list_peripherals(self.api_key, self.api_url)
+            catalog = _client.peripheral_catalog(self.api_key, self.api_url)
         except _client.PeripheralsUnsupported as exc:
             raise RuntimeError(
                 f"{exc}; App(peripherals=...) needs a server that does"
             ) from None
-        names = {p["name"] for p in offered}
+        # Every board has standard equipment (the Ethernet module): asking
+        # for it asks for nothing.
+        standard = {s["name"] for s in catalog["standard"]}
+        self.peripherals = [n for n in self.peripherals if n not in standard]
+        names = {p["name"] for p in catalog["peripherals"]}
         unknown = [n for n in self.peripherals if n not in names]
         if unknown:
             raise ValueError(

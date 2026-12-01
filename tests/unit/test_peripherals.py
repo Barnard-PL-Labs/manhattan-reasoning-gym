@@ -25,6 +25,15 @@ IMU = {
 }
 
 
+ETHERNET = {
+    "name": "lan8720",
+    "kind": "ethernet",
+    "part": "LAN8720",
+    "header": "J40",
+    "notes": None,
+}
+
+
 class _Resp:
     def __init__(self, status, body):
         self.status_code = status
@@ -49,7 +58,7 @@ def server(monkeypatch):
         seen["get"] = url
         if seen.get("old_server"):
             return _Resp(404, {"detail": "Not Found"})
-        return _Resp(200, {"peripherals": [IMU]})
+        return _Resp(200, {"peripherals": [IMU], "standard": [ETHERNET]})
 
     def fake_post(url, headers, timeout, **kwargs):
         seen["posts"].append((url, kwargs))
@@ -109,8 +118,8 @@ def test_app_normalizes_names(design):
     app = _app.App("t", design=design, api_key="k", peripherals=[" MPU6050", "mpu6050"])
     assert app.peripherals == ["mpu6050"]
     assert _app.App("t", design=design, api_key="k").peripherals == []
-    one = _app.App("t", design=design, api_key="k", peripherals="lan8720")
-    assert one.peripherals == ["lan8720"]
+    one = _app.App("t", design=design, api_key="k", peripherals="bme280")
+    assert one.peripherals == ["bme280"]
 
 
 def test_program_checks_then_submits_the_request(server, design, monkeypatch):
@@ -150,10 +159,10 @@ def test_run_flag_is_repeatable(monkeypatch):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["mrg", "run", "x.py", "--peripheral", "mpu6050", "--peripheral", "lan8720"],
+        ["mrg", "run", "x.py", "--peripheral", "mpu6050", "--peripheral", "bme280"],
     )
     _cli.main()
-    assert captured["args"].peripherals == ["mpu6050", "lan8720"]
+    assert captured["args"].peripherals == ["mpu6050", "bme280"]
 
 
 def test_mrg_peripherals_lists_names_and_pins(server, monkeypatch, capsys):
@@ -163,12 +172,14 @@ def test_mrg_peripherals_lists_names_and_pins(server, monkeypatch, capsys):
     assert "mpu6050" in out and "imu" in out
     assert "E13" in out and "J39.17" in out
     assert "peripherals=[" in out
+    assert "Standard on every board" in out and "ethernet (LAN8720, J40)" in out
 
 
 def test_mrg_peripherals_json(server, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["mrg", "peripherals", "--api-key", "k", "--json"])
     _cli.main()
-    assert '"name": "mpu6050"' in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert '"name": "mpu6050"' in out and '"standard"' in out
 
 
 def test_mrg_peripherals_on_an_old_server(server, monkeypatch):
@@ -188,3 +199,12 @@ def test_a_local_build_sends_the_request(monkeypatch, design):
     monkeypatch.setattr(_app._client, "reserve_local_build", reserve)
     _app._reserve_after_build("t", "k", "https://api.example", peripherals=["mpu6050"])
     assert seen == {"flash_identity": True, "peripherals": ["mpu6050"]}
+
+
+def test_asking_for_standard_equipment_asks_for_nothing(server, design, monkeypatch):
+    """Every board has the Ethernet module: it isn't refused, and isn't sent."""
+    app = _app.App("t", design=design, api_key="k", peripherals=["lan8720", "mpu6050"])
+    monkeypatch.setattr(app, "_wait_for_board", lambda job_id: None)
+    app._program()
+    (_, kwargs), = server["posts"]
+    assert kwargs["data"]["peripherals"] == "mpu6050"

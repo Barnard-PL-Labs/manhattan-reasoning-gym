@@ -576,14 +576,20 @@ def cmd_jobs(args: argparse.Namespace) -> None:
 def cmd_peripherals(args: argparse.Namespace) -> None:
     api_key, api_url = _creds(args)
     try:
-        offered = _client.list_peripherals(api_key, api_url)
+        catalog = _client.peripheral_catalog(api_key, api_url)
     except _client.PeripheralsUnsupported as exc:
         sys.exit(f"error: {exc}")
     except requests.HTTPError as exc:
         _request_failed(exc)
     if args.json:
-        print(json.dumps(offered, indent=2))
+        print(json.dumps(catalog, indent=2))
         return
+    offered = catalog["peripherals"]
+    standard = ", ".join(
+        f"{s['kind']} ({s['part']}, {s['header']})" for s in catalog["standard"]
+    )
+    if standard:
+        print(f"\n  Standard on every board (no need to ask): {standard}")
     if not offered:
         print("\n  No board has any peripherals right now.\n")
         return
@@ -1075,7 +1081,7 @@ def main() -> None:
     # peripherals [--json]
     per_p = sub.add_parser(
         "peripherals", parents=[common],
-        help="list the peripherals wired to boards (IMU, Ethernet, ...) "
+        help="list the peripherals wired to some boards (an IMU, ...) "
              "that you can ask for, with their pins",
     )
     per_p.add_argument("--json", action="store_true",

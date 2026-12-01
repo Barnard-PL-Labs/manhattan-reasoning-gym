@@ -475,6 +475,17 @@ def list_peripherals(api_key: str, api_url: str) -> list[dict]:
     Raises:
         PeripheralsUnsupported: The server has no peripherals endpoint.
     """
+    return peripheral_catalog(api_key, api_url)["peripherals"]
+
+
+def peripheral_catalog(api_key: str, api_url: str) -> dict:
+    """``GET /peripherals`` whole: ``peripherals`` (see ``list_peripherals``)
+    and ``standard``, the hardware every board has (the Ethernet module),
+    which you never need to ask for.
+
+    Raises:
+        PeripheralsUnsupported: The server has no peripherals endpoint.
+    """
     resp = requests.get(
         f"{api_url}/peripherals", headers={"X-API-Key": api_key},
         timeout=_REQUEST_TIMEOUT,
@@ -484,7 +495,9 @@ def list_peripherals(api_key: str, api_url: str) -> list[dict]:
             f"{api_url} does not support board peripherals yet"
         )
     resp.raise_for_status()
-    return resp.json()["peripherals"]
+    body = resp.json()
+    body.setdefault("standard", [])
+    return body
 
 
 def list_fpgas(api_key: str, api_url: str) -> list[dict]:

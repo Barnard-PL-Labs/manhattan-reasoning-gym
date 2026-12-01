@@ -49,6 +49,21 @@
 
 ### Changed
 
+- `mrg run` builds the bitstream locally by default. `App(local=None)` (the
+  new default) means auto: build on this machine when Docker answers and the
+  design is a single file, otherwise build in the cloud and print one line
+  saying why (Docker not found or not running, multi-file design, or the
+  build image can't be pulled) and how to build locally. Auto's check is one
+  `docker info` with a timeout: no image pull, no prompt, so callers without
+  Docker (services, CI) keep building in the cloud. `--local` /
+  `local=True` still force a local build (or fail); the new `--cloud` /
+  `local=False` force a cloud build without checking Docker. `$MRG_BUILD`
+  (`local`, `cloud` or `auto`) sets the default; the flag or argument wins
+  over it. The first auto-chosen local build says it is downloading the build
+  image before the pull progress, and a local build warns when Docker has
+  under 4 GB of memory, naming the Docker Desktop setting. Set
+  `MRG_BUILD=cloud` to keep the previous behaviour.
+
 - Ctrl-C while waiting for a cloud build now says what happened to the job:
   "cancelled build <id> on the server", or, if the cancel request fails,
   that the build is still running and `mrg cancel <id>` stops it. The cancel

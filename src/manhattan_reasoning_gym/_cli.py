@@ -224,8 +224,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.top = args.top
     if args.transport is not None:
         app.transport = args.transport
-    if getattr(args, "local", False):
-        app.local = True
+    if getattr(args, "local", None) is not None:
+        app.local = args.local
     if getattr(args, "build_dir", None) is not None:
         app.build_dir = args.build_dir
     if getattr(args, "build_timeout", None) is not None:
@@ -922,18 +922,25 @@ def main() -> None:
     # Removed: kept only to say so instead of argparse's "unrecognized".
     run_p.add_argument("--fpga-id", type=int, default=None, dest="fpga_id",
                        help=argparse.SUPPRESS)
-    run_p.add_argument("--local", action="store_true",
-                       help="build the bitstream on this machine (Docker, pinned "
-                            "build image) and upload it, instead of building on "
-                            "the server")
+    where = run_p.add_mutually_exclusive_group()
+    where.add_argument("--local", action="store_const", const=True,
+                       default=None, dest="local",
+                       help="build the bitstream on this machine (Docker, "
+                            "pinned build image) and upload it; fail if that "
+                            "can't be done. Default: $MRG_BUILD "
+                            "(local|cloud|auto), else auto: local when Docker "
+                            "is usable and the design is one file, else cloud")
+    where.add_argument("--cloud", action="store_const", const=False,
+                       dest="local",
+                       help="build the bitstream on the build server")
     run_p.add_argument("--build-dir", default=None, dest="build_dir",
                        metavar="DIR",
-                       help="with --local: where to put design.bit and the "
+                       help="local builds: where to put design.bit and the "
                             "build logs (default: $MRG_BUILD_DIR, else "
                             "./build/<app name>/)")
     run_p.add_argument("--build-timeout", type=lambda s: int(float(s)),
                        default=None, dest="build_timeout", metavar="SECONDS",
-                       help="with --local: how long the gateware stage may "
+                       help="local builds: how long the gateware stage may "
                             "take (default: $MRG_BUILD_TIMEOUT, else no limit)")
     run_p.add_argument("--platform", default=None, dest="build_platform",
                        metavar="PLATFORM", help=_PLATFORM_HELP)

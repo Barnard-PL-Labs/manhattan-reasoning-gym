@@ -11,6 +11,8 @@ mrg run examples/multi_file/client.py
 ```
 
 The client reads back `0x12345678`. This command builds and programs a real FPGA.
+The build runs in the cloud even when Docker is installed: local builds take a
+single design file, so `mrg run` says so in one line and builds in the cloud.
 Discovery starts in the folder containing `design.v`, even when the client is
 launched from another working directory.
 

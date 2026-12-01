@@ -246,8 +246,17 @@ def test_bad_mrg_transport_env_exits_with_a_message(monkeypatch):
 
 
 def test_run_local_flag_parsed(monkeypatch):
-    assert _run_main(monkeypatch, ["run", "app.py"], "cmd_run").local is False
+    # No flag: the App's own choice stands ($MRG_BUILD, else auto).
+    assert _run_main(monkeypatch, ["run", "app.py"], "cmd_run").local is None
     assert _run_main(monkeypatch, ["run", "app.py", "--local"], "cmd_run").local
+    cloud = _run_main(monkeypatch, ["run", "app.py", "--cloud"], "cmd_run")
+    assert cloud.local is False
+
+
+def test_run_local_and_cloud_are_exclusive(monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        _run_main(monkeypatch, ["run", "app.py", "--local", "--cloud"], "cmd_run")
+    assert "not allowed with argument" in capsys.readouterr().err
 
 
 def test_cmd_run_applies_local_flag(monkeypatch):
@@ -277,6 +286,13 @@ def test_cmd_run_applies_local_flag(monkeypatch):
     )
     _cli.cmd_run(args)
     assert fake_app.local is True
+    # --cloud overrides an App(local=True); no flag leaves the App alone.
+    for flag, expect in ((False, False), (None, True)):
+        _app._registry.clear()
+        fake_app.local = True
+        args.local = flag
+        _cli.cmd_run(args)
+        assert fake_app.local is expect
 
 
 # -- sessions, not board numbers ---------------------------------------------

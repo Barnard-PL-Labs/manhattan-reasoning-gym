@@ -209,11 +209,23 @@ def test_build_bitstream_bakes_slot_and_writes_manifest(monkeypatch, tmp_path):
         "built_at": built.manifest["built_at"],
         "source_revision": "a1b2c3d",
     }
+    # On disk the manifest also lists the source; the upload manifest doesn't
+    # (the server refuses fields it doesn't know).
     on_disk = json.loads((tmp_path / "out" / "manifest.json").read_text())
-    assert on_disk == built.manifest
+    sha = hashlib.sha256(b"# design\n").hexdigest()
+    assert on_disk == {
+        **built.manifest, "sources": [{"path": "design.py", "sha256": sha}],
+    }
+    assert "sources" not in built.manifest
     run = next(c for c in calls if c[:2] == ["docker", "run"])
     assert "--network=none" in run and "sha256:img" in run
     assert run[-5:] == ["/design/design.py", "4", "60000000", "", ""]
+    # Only the design file is mounted, read-only: not its folder.
+    mounts = [run[i + 1] for i, part in enumerate(run) if part == "-v"]
+    assert mounts == [
+        f"{design.resolve()}:/design/design.py:ro",
+        f"{(tmp_path / 'out').resolve()}:/output",
+    ]
 
 
 def test_build_bitstream_defaults_to_50mhz(monkeypatch, tmp_path):
@@ -781,10 +793,96 @@ def test_build_first_does_not_retry_other_reserve_errors(
     assert events == [("build", None, "sha256:img"), ("reserve", True)]
 
 
-def test_local_rejects_multi_file_projects(local_app):
-    local_app.sources = ["rtl/a.v"]
-    with pytest.raises(ValueError, match="single design file"):
-        local_app._program()
+def _multi_file(tmp_path):
+    """examples/multi_file in miniature: a top, a child module, a header."""
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl" / "child.v").write_text(
+        '`include "values.vh"\nmodule child(); endmodule\n'
+    )
+    (tmp_path / "values.vh").write_text("`define V 1\n")
+    top = tmp_path / "top.v"
+    top.write_text("module top(); child u(); endmodule\n")
+    return top
+
+
+def test_build_bitstream_builds_a_bundle_from_out_dir(monkeypatch, tmp_path):
+    import zipfile
+
+    from manhattan_reasoning_gym._project import source_bundle
+
+    top = _multi_file(tmp_path)
+    calls = _fake_docker(monkeypatch)
+    out = tmp_path / "out"
+    bundle = source_bundle(top, single_file_raw=True)
+    _local_bitstream.build_bitstream(top, out_dir=out, image="sha256:img",
+                                     bundle=bundle)
+    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    assert run[-5] == "/output/project.zip"
+    names = zipfile.ZipFile(out / "project.zip").namelist()
+    assert sorted(names) == [
+        "mrg-project.json", "rtl/child.v", "top.v", "values.vh",
+    ]
+
+
+def test_local_multi_file_builds_the_cloud_bundle(monkeypatch, tmp_path):
+    top = _multi_file(tmp_path)
+    app = _app.App("t", design=str(top), api_key="key", local=True)
+    seen = {}
+    try:
+        monkeypatch.setattr(
+            _local_bitstream._docker, "resolve_build_platform",
+            lambda image, o: ("linux/amd64", None),
+        )
+        monkeypatch.setattr(_local_bitstream, "resolve_image", lambda **k: "sha256:i")
+        monkeypatch.setattr(_local_bitstream, "supports_bundles", lambda i, p: True)
+        monkeypatch.setattr(
+            _local_bitstream, "identity_placeholder", lambda i, p: PLACEHOLDER
+        )
+        monkeypatch.setattr(
+            _app.App, "_program_local_build_first",
+            lambda self, image, ph: seen.update(bundle=self._bundle),
+        )
+        assert app._program_local() is True
+    finally:
+        _app._registry.remove(app)
+    assert seen["bundle"][:2] == b"PK"
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_image_without_bundle_support(monkeypatch, tmp_path, capsys, auto):
+    top = _multi_file(tmp_path)
+    app = _app.App("t", design=str(top), api_key="key", local=True)
+    try:
+        monkeypatch.setattr(
+            _local_bitstream._docker, "resolve_build_platform",
+            lambda image, o: ("linux/amd64", None),
+        )
+        monkeypatch.setattr(
+            _local_bitstream._docker, "image_present", lambda i, p: True
+        )
+        monkeypatch.setattr(_local_bitstream, "resolve_image", lambda **k: "sha256:i")
+        monkeypatch.setattr(_local_bitstream, "supports_bundles", lambda i, p: False)
+        if auto:
+            assert app._program_local(auto=True) is False
+            assert "building in the cloud" in capsys.readouterr().out
+        else:
+            with pytest.raises(_local_bitstream.LocalBuildError, match="multi-file"):
+                app._program_local()
+    finally:
+        _app._registry.remove(app)
+
+
+def test_supports_bundles_asks_the_image(monkeypatch):
+    seen = []
+
+    def run(cmd, capture_output=True, text=True):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0 if "new" in cmd else 1, "", "")
+
+    monkeypatch.setattr(_local_bitstream.subprocess, "run", run)
+    assert _local_bitstream.supports_bundles("new", "linux/amd64")
+    assert not _local_bitstream.supports_bundles("old", "linux/amd64")
+    assert "unpack_project" in seen[0][-1] and "--network=none" in seen[0]
 
 
 def test_build_with_the_counter_asks_the_pipeline_and_records_the_clock(

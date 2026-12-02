@@ -53,6 +53,34 @@
 
 ### Changed
 
+- `mrg run` builds the bitstream locally by default. `App(local=None)` (the
+  new default) means auto: build on this machine when Docker answers,
+  otherwise build in the cloud and print one line saying why (Docker not
+  found or not running, or the build image can't be pulled) and how to build
+  locally. Auto's check is one
+  `docker info` with a timeout: no image pull, no prompt, so callers without
+  Docker (services, CI) keep building in the cloud. `--local` /
+  `local=True` still force a local build (or fail); the new `--cloud` /
+  `local=False` force a cloud build without checking Docker. `$MRG_BUILD`
+  (`local`, `cloud` or `auto`) sets the default; the flag or argument wins
+  over it. The first auto-chosen local build says it is downloading the build
+  image before the pull progress, and a local build warns when Docker has
+  under 4 GB of memory, naming the Docker Desktop setting. Set
+  `MRG_BUILD=cloud` to keep the previous behaviour.
+- Local builds take multi-file designs (`sources`, `include_dir`, discovered
+  imports/instances/includes): `mrg run --local` builds the same source
+  bundle a cloud build uploads (kept as `project.zip` in the build folder), so
+  files outside the design's folder work too. Before, `--local` refused
+  `sources`/`include_dir`. An image whose pipeline can't build bundles (a custom
+  `$MRG_LOCAL_BUILD_IMAGE`) is caught before the build: auto mode builds in
+  the cloud with a one-line note, `--local` fails. Selection, limits and
+  errors (missing source, oversized bundle, escaping dependency) are the
+  cloud's own, since both run `source_bundle`. (#49)
+- Local builds no longer mount the design's folder: the container sees only
+  the design file (read-only) or the source bundle. `manifest.json` lists
+  the files the build used with their sha256 under `sources` (kept on disk,
+  not uploaded: the server's manifest schema has no such field).
+
 - Ctrl-C while waiting for a cloud build now says what happened to the job:
   "cancelled build <id> on the server", or, if the cancel request fails,
   that the build is still running and `mrg cancel <id>` stops it. The cancel

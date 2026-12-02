@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -223,24 +224,28 @@ class LocalBuildAPIError(RuntimeError):
     """The server refused a local-build call; ``code`` is its error code.
 
     ``message`` is the server's message. ``bitstream``, when set, is the
-    bitstream this machine built before the refusal: it stays in the build
+    bitstream this machine had ready before the refusal: built by this run,
+    or (``reused``) a saved build of the same inputs. It stays in the build
     folder, and the error says where.
     """
 
     def __init__(
-        self, status: int, code: str, message: str, *, bitstream=None
+        self, status: int, code: str, message: str, *, bitstream=None,
+        reused: bool = False,
     ) -> None:
         text = message
         if bitstream is not None:
-            text = (
-                f"{message.rstrip('. ')}. The bitstream was built and kept at "
-                f"{bitstream}"
+            what = (
+                "The saved build was reused (nothing was rebuilt) and is still at"
+                if reused else "The bitstream was built and kept at"
             )
+            text = f"{message.rstrip('. ')}. {what} {bitstream}"
         super().__init__(f"{text} ({status} {code})")
         self.status = status
         self.code = code
         self.message = message
         self.bitstream = bitstream
+        self.reused = reused
 
 
 def _error_detail(resp) -> dict:
@@ -320,7 +325,10 @@ BUILD_LOG_UPLOAD_BYTES = 256 * 1024
 
 
 def _log_tail(path) -> bytes | None:
-    """The last ``BUILD_LOG_UPLOAD_BYTES`` of a log file, or None if unreadable."""
+    """The last ``BUILD_LOG_UPLOAD_BYTES`` of a log file (or of the log
+    itself, given as bytes), or None if unreadable or empty."""
+    if isinstance(path, bytes):
+        return path[-BUILD_LOG_UPLOAD_BYTES:] or None
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -343,17 +351,23 @@ def upload_bitstream(
     build_started_at: str | None = None,
     build_log=None,
     sources: list | None = None,
+    bitstream: bytes | None = None,
 ) -> dict:
     """Upload a locally built ``.bit`` and its manifest; the server queues a flash.
 
     The keyword arguments are only for the web dashboard, like ``submit``'s
     ``command``/``project``: the design file's name, the command line, the
     project name, when the build started (ISO 8601, same clock as the
-    manifest's ``built_at``), the path of ``build.log`` (its last
-    ``BUILD_LOG_UPLOAD_BYTES`` are sent) and ``sources``, the files built
+    manifest's ``built_at``), ``build_log``, the path of ``build.log`` or
+    the log itself as bytes (its last ``BUILD_LOG_UPLOAD_BYTES`` are sent),
+    and ``sources``, the files built
     (``[{"path", "sha256"}]``, as in ``manifest.json``). They go as extra
     form fields, never in the manifest (the server refuses manifest fields
     it doesn't know); a server from before them ignores them.
+
+    ``bitstream``: the bitstream's bytes, sent instead of reading
+    ``bitstream_path`` (which then only names the file), so what goes up is
+    exactly what the manifest describes even if the file was replaced since.
     """
     data = {"manifest": json.dumps(manifest)}
     if filename:
@@ -367,7 +381,10 @@ def upload_bitstream(
     if sources:
         data["sources"] = json.dumps(sources)
     log = _log_tail(build_log) if build_log else None
-    with open(bitstream_path, "rb") as f:
+    with (
+        contextlib.nullcontext(bitstream) if bitstream is not None
+        else open(bitstream_path, "rb")
+    ) as f:
         files = {"file": (os.path.basename(str(bitstream_path)), f)}
         if log:
             files["build_log"] = ("build.log", log, "text/plain")

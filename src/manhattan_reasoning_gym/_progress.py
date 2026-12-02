@@ -7,7 +7,10 @@ Falls back to plain phase-change lines when stdout isn't a TTY (pipes, CI).
 
 from __future__ import annotations
 
+import contextlib
+import signal
 import sys
+import threading
 import time
 from typing import TextIO
 
@@ -217,3 +220,22 @@ class PullProgress:
         if self.color:
             self.stream.write(_CLEAR_LINE)
             self.stream.flush()
+
+
+@contextlib.contextmanager
+def sigint_shielded():
+    """Ignore Ctrl-C for the duration (main thread only), so a second press
+    cannot abort a cleanup step (a cancel or release request, removing a
+    build container) halfway."""
+    orig = None
+    if threading.current_thread() is threading.main_thread():
+        try:
+            orig = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except (ValueError, TypeError):
+            orig = None
+    try:
+        yield
+    finally:
+        if orig is not None:
+            signal.signal(signal.SIGINT, orig)

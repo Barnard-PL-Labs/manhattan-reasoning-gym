@@ -363,7 +363,11 @@ identity ROM):
    under `sources` every file the build used with its sha256, paths as in the
    bundle), `build.log` and nextpnr's `litex.log` (plus `project.zip` for a
    multi-file design). `sources` stays on your disk; it isn't uploaded. Each build replaces the previous
-   build's files there and leaves other files alone. The bitstream and folder
+   build's files there and leaves other files alone. A build is made in its
+   own staging folder (`.staging-<random>/` inside, removed when it ends) and
+   moved in only once it is complete, so two runs of the same app at once
+   never mix their files, and each uploads its own bitstream; an interrupted
+   build leaves the previous one in place. The bitstream and folder
    paths are printed when the build finishes, and so is a timing/utilisation
    summary (target part, Fmax per clock, resource use, stage times). Choose
    another folder with `mrg run --local --build-dir DIR`, `$MRG_BUILD_DIR`, or
@@ -377,8 +381,7 @@ identity ROM):
    every file in the multi-file bundle), the same build image digest, Docker
    platform, `sys_clk_freq`, timing target, top module and solve-cycle
    counter setting, and the same SDK build script. A successful build records
-   these as a key in `build-cache.json`; a failed or interrupted build leaves
-   none. The bitstream's sha256 must still match `manifest.json`, or it is
+   these as a key in `build-cache.json`; a failed build leaves none. The bitstream's sha256 must still match `manifest.json`, or it is
    built again. A reused build uploads the same bitstream and manifest as
    when it was built. So when the server refuses the job after a build (for
    example `429 board_quota_exceeded`), running the same command again later

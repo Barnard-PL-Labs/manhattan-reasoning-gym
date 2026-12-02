@@ -618,7 +618,11 @@ def test_patch_identity_writes_slot_identity_and_manifest(monkeypatch, tmp_path)
     assert ident[3] == 0xC0A80168
     on_disk = (out / "identity_placeholder.hex").read_text()
     assert _local_bitstream.parse_identity_hex(on_disk) == PLACEHOLDER
-    assert "identity patched" in (out / "build.log").read_text()
+    # The patch's output goes up with this run's log; build.log on disk
+    # stays the build's own.
+    assert "identity patched" in patched.log
+    assert patched.data == PATCHED
+    assert not list(out.glob(_local_bitstream.STAGING_PREFIX + "*"))
 
 
 def test_patch_identity_refuses_when_placeholder_is_missing(monkeypatch, tmp_path):

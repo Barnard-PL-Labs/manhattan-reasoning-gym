@@ -639,10 +639,10 @@ def test_ctrl_c_cancels_the_build_and_says_so(monkeypatch, cloud_app, capsys):
         cloud_app._program()
     assert seen == {"sigint": signal.SIG_IGN, "job": "build-job-123"}
     assert signal.getsignal(signal.SIGINT) is before
-    assert "cancelled build build-job-123" in capsys.readouterr().err
+    assert "cancelled job build-jo on the server" in capsys.readouterr().err
 
 
-def test_a_failed_cancel_says_the_build_is_still_running(
+def test_a_failed_cancel_says_how_to_clean_up(
     monkeypatch, cloud_app, capsys
 ):
     monkeypatch.setattr(
@@ -657,8 +657,8 @@ def test_a_failed_cancel_says_the_build_is_still_running(
     with pytest.raises(KeyboardInterrupt):
         cloud_app._program()
     err = capsys.readouterr().err
-    assert "still running on the server" in err
-    assert "mrg cancel build-job-123" in err
+    assert "could not cancel job build-jo (offline)" in err
+    assert "'mrg status'" in err and "mrg reset --session ID" in err
 
 
 def test_a_poll_timeout_leaves_the_build_running(monkeypatch, cloud_app):

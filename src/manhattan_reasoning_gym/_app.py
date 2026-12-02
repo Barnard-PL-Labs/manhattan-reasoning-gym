@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import os
 import re
 import shlex
@@ -618,10 +617,17 @@ class App:
                 f"build finishes). Output: {out_dir}",
                 flush=True,
             )
-            built = self._local_build(out_dir, image, None)
+            try:
+                built = self._local_build(out_dir, image, None)
+            except KeyboardInterrupt:
+                _say(self.name, (
+                    "build stopped; nothing was reserved on the server and "
+                    f"{_shown_path(out_dir)} is as it was"
+                ))
+                raise
         res = _reserve_after_build(
             self.name, self.api_key, self.api_url, built.path,
-            **_peripheral_kwargs(self.peripherals),
+            reused=built.reused, **_peripheral_kwargs(self.peripherals),
         )
         job_id = res["job_id"]
         try:
@@ -641,6 +647,10 @@ class App:
                 )
             self._print_build_output(built)
             self._upload(job_id, built)
+        except KeyboardInterrupt:
+            # The upload may have landed: then the job can be past cancelling.
+            _cancel_abandoned_job(self.name, job_id, self.api_key, self.api_url)
+            raise
         except BaseException:
             _cancel_quietly(job_id, self.api_key, self.api_url)
             raise
@@ -691,6 +701,9 @@ class App:
                         "run `mrg run --local` again to reserve a new slot",
                     ) from exc
                 raise
+        except KeyboardInterrupt:
+            _cancel_abandoned_job(self.name, job_id, self.api_key, self.api_url)
+            raise
         except BaseException:
             _cancel_quietly(job_id, self.api_key, self.api_url)
             raise
@@ -700,15 +713,23 @@ class App:
         """Upload a local build, with what the dashboard shows for it: the
         design's name, command line and project (as ``_program`` sends with
         a cloud build), the build's start time, its ``build.log`` and the
-        list of files it built."""
+        list of files it built.
+
+        Sends this run's own bitstream bytes and log (``built.data``,
+        ``built.log``), never re-reads ``build/<name>/``: another run of the
+        same app may have published its own build there meanwhile."""
         _client.upload_bitstream(
             job_id, built.path, built.manifest, self.api_key, self.api_url,
             filename=Path(self.design).name,
             command=_command_line(),
             project=self.name,
             build_started_at=built.started_at,
-            build_log=built.path.parent / "build.log",
+            build_log=(
+                built.log.encode() if built.log is not None
+                else built.path.parent / "build.log"
+            ),
             sources=built.sources,
+            bitstream=built.data,
         )
 
     def _wait_for_board(self, job_id: str, *, flash_only: bool = False) -> None:
@@ -972,12 +993,14 @@ def _reserve_after_build(
     api_url: str,
     bitstream: Path | None = None,
     *,
+    reused: bool = False,
     peripherals: list[str] | None = None,
 ) -> dict:
     """``reserve_local_build`` for a finished flash-time-identity bitstream,
     retrying while the server answers ``503 no_build_capacity`` or
-    ``402 build_in_flight``. If it gives up, the error says where the built
-    bitstream is."""
+    ``402 build_in_flight``. If it gives up, the error says where the
+    bitstream is, and whether it was built now or ``reused`` (a saved
+    build)."""
     deadline = time.monotonic() + _RESERVE_RETRY_FOR
     while True:
         try:
@@ -992,51 +1015,130 @@ def _reserve_after_build(
                     raise
                 raise _client.LocalBuildAPIError(
                     exc.status, exc.code, exc.message, bitstream=bitstream,
+                    reused=reused,
                 ) from exc
         print(
-            f"[{name}] bitstream built; waiting to flash it: {reason} "
+            f"[{name}] bitstream {'ready' if reused else 'built'}; waiting to "
+            f"flash it: {reason} "
             f"(retrying in {_RESERVE_RETRY_EVERY:.0f}s)",
             flush=True,
         )
         time.sleep(_RESERVE_RETRY_EVERY)
 
 
-@contextlib.contextmanager
-def _sigint_shielded():
-    """Ignore Ctrl-C for the duration (main thread only), so a second press
-    cannot abort a cleanup request halfway."""
-    orig = None
-    if threading.current_thread() is threading.main_thread():
-        try:
-            orig = signal.getsignal(signal.SIGINT)
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-        except (ValueError, TypeError):
-            orig = None
-    try:
-        yield
-    finally:
-        if orig is not None:
-            signal.signal(signal.SIGINT, orig)
+_sigint_shielded = _progress.sigint_shielded
+
+
+#: After Ctrl-C, how long to wait for a job the server can no longer cancel
+#: (it is being flashed) to reach its board, so that board can be released;
+#: and how often to look. A second Ctrl-C stops waiting.
+_ABANDON_WAIT = 30.0
+_ABANDON_POLL = 1.0
+
+
+def _say(name: str, text: str) -> None:
+    print(f"[{name}] {text}", file=sys.stderr, flush=True)
+
+
+def _server_says(exc: Exception) -> str:
+    """The server's message for a failed request, else the exception."""
+    response = getattr(exc, "response", None)
+    refusal = _client.server_refusal(response)
+    if refusal is not None:
+        return refusal[2].rstrip(".")
+    return str(exc)
 
 
 def _cancel_abandoned_job(name: str, job_id: str, api_key: str, api_url: str) -> None:
-    """Cancel a job this client stopped waiting for, and tell the user.
+    """Stop a job this client stopped waiting for (Ctrl-C), and leave no
+    board held for nobody. Says what happened either way.
 
-    If the cancel request fails, say the build is still running on the server
-    and how to cancel it.
+    Cancels the job. Once it is being flashed the server refuses (409): then
+    wait up to ``_ABANDON_WAIT`` s for it to reach its board and release that
+    session (a second Ctrl-C stops waiting). If that can't be done, print the
+    exact command that does it -- never only ``mrg cancel``, which the server
+    would refuse too.
     """
+    short = str(job_id)[:8]
     try:
         with _sigint_shielded():
             _client.cancel_job(job_id, api_key, api_url)
+    except requests.HTTPError as exc:
+        if exc.response is None or exc.response.status_code != 409:
+            _say(name, (
+                f"could not cancel job {short} ({_server_says(exc)}). Check "
+                "'mrg status': 'mrg cancel JOB' stops a build, 'mrg reset "
+                "--session ID' releases a board."
+            ))
+            return
     except Exception as exc:
-        print(
-            f"[{name}] could not cancel build {job_id} ({exc}); it is still "
-            f"running on the server. Cancel it with: mrg cancel {job_id}",
-            file=sys.stderr, flush=True,
-        )
+        _say(name, (
+            f"could not cancel job {short} ({exc}). Check 'mrg status': "
+            "'mrg cancel JOB' stops a build, 'mrg reset --session ID' "
+            "releases a board."
+        ))
         return
-    print(f"[{name}] cancelled build {job_id} on the server", file=sys.stderr,
-          flush=True)
+    else:
+        _say(name, f"cancelled job {short} on the server")
+        return
+    _release_when_flashed(name, job_id, api_key, api_url)
+
+
+def _release_when_flashed(name: str, job_id: str, api_key: str, api_url: str) -> None:
+    """For a job too far along to cancel: wait (bounded, interruptible) for
+    the session it starts, release it, and say so; or say how to."""
+    short = str(job_id)[:8]
+    _say(name, (
+        f"job {short} is already being flashed and can't be cancelled; "
+        f"waiting up to {_ABANDON_WAIT:.0f}s to release its board "
+        "(Ctrl-C again to stop waiting)"
+    ))
+    session = None
+    deadline = time.monotonic() + _ABANDON_WAIT
+    try:
+        while True:
+            try:
+                job = _client.get_job(job_id, api_key, api_url)
+            except requests.RequestException:
+                job = {}
+            session = job.get("session_id") or session
+            status = job.get("status")
+            if status in ("failed", "cancelled"):
+                _say(name, f"job {short} ended ({status}); no board is held")
+                return
+            if session and status == "complete":
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(_ABANDON_POLL)
+    except KeyboardInterrupt:
+        pass
+    if session and _release_quietly(session, api_key, api_url):
+        _say(name, f"released the board job {short} was flashed onto")
+        return
+    if session:
+        _say(name, (
+            f"job {short}'s board is still yours; release it with: "
+            f"mrg reset --session {session}"
+        ))
+    else:
+        _say(name, (
+            f"job {short} may still give you a board once it is flashed; "
+            "run 'mrg status' and release it with: mrg reset --session ID"
+        ))
+
+
+def _release_quietly(session_id: str, api_key: str, api_url: str) -> bool:
+    """Release a session; True if it is over (released now, or already)."""
+    try:
+        with _sigint_shielded():
+            _client.release_session(session_id, api_key, api_url)
+    except requests.HTTPError as exc:
+        # 404: the session already ended.
+        return exc.response is not None and exc.response.status_code == 404
+    except Exception:
+        return False
+    return True
 
 
 def _cancel_quietly(job_id: str, api_key: str, api_url: str) -> None:

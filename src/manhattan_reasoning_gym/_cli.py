@@ -292,10 +292,10 @@ def _refusal_message(exc: Exception) -> str | None:
     no capacity) or for not being signed in; None for anything else (a
     server crash, a proxy's error page, a refusal we don't expect), which
     keeps its traceback."""
-    bitstream = None
+    bitstream, reused = None, False
     if isinstance(exc, _client.LocalBuildAPIError):
         status, code, message = exc.status, exc.code, exc.message
-        bitstream = exc.bitstream
+        bitstream, reused = exc.bitstream, getattr(exc, "reused", False)
         structured = code != "http_error"
     else:
         refusal = _client.server_refusal(exc.response)
@@ -313,7 +313,12 @@ def _refusal_message(exc: Exception) -> str | None:
     lines = [f"error: {message} ({status} {code})"]
     if code in _REFUSAL_HINTS:
         lines.append(f"  {_REFUSAL_HINTS[code]}")
-    if bitstream is not None:
+    if bitstream is not None and reused:
+        lines.append(
+            f"  nothing was rebuilt: the saved build at {bitstream} was reused "
+            "and is still there; run the same command again to flash it"
+        )
+    elif bitstream is not None:
         lines.append(
             f"  the bitstream was built and is kept at {bitstream}; run the "
             "same command again to flash it (an unchanged design isn't rebuilt)"
@@ -757,8 +762,63 @@ def cmd_logs(args: argparse.Namespace) -> None:
 def cmd_cancel(args: argparse.Namespace) -> None:
     api_key, api_url = _creds(args)
     job_id = _job_id(args, api_key, api_url)
-    _client.cancel_job(job_id, api_key, api_url)
+    try:
+        _client.cancel_job(job_id, api_key, api_url)
+    except requests.HTTPError as exc:
+        sys.exit(_cancel_refused(exc, job_id, api_key, api_url))
     print(f"cancelled {job_id}")
+
+
+def _cancel_refused(
+    exc: requests.HTTPError, job_id: str, api_key: str, api_url: str
+) -> str:
+    """The ``error:`` text for a cancel the server refused. A job past
+    cancelling (409: being flashed, or finished) may hold a board: then say
+    how to release it. Anything that isn't one of the server's refusals
+    keeps its traceback."""
+    status = exc.response.status_code if exc.response is not None else None
+    if status == 401:
+        return (
+            "error: this needs you to be signed in.\n"
+            "  run 'mrg login', set $MRG_API_KEY, or pass --api-key"
+        )
+    refusal = _client.server_refusal(exc.response)
+    if refusal is None:
+        raise exc
+    status, code, message = refusal
+    text = f"error: {message} ({status} {code})"
+    if status != 409:
+        return text
+    try:
+        job = _client.get_job(job_id, api_key, api_url)
+    except (requests.RequestException, ValueError):
+        job = {}
+    session = job.get("session_id")
+    if job.get("status") in ("failed", "cancelled"):
+        return text
+    if session and _session_live(session, api_key, api_url):
+        return (
+            f"{text}\n  its board is still yours; release it with: "
+            f"mrg reset --session {session}"
+        )
+    if session:
+        return text  # flashed, and that session has ended: nothing held
+    return (
+        f"{text}\n  it is being flashed; once it is, release its board with "
+        "'mrg reset --session ID' (see 'mrg status')"
+    )
+
+
+def _session_live(session_id: str, api_key: str, api_url: str) -> bool:
+    """True unless the server says the session is over (404); an error
+    counts as live, so the hint to release it is never dropped wrongly."""
+    try:
+        _client.get_session(session_id, api_key, api_url)
+    except requests.HTTPError as exc:
+        return exc.response is None or exc.response.status_code != 404
+    except requests.RequestException:
+        return True
+    return True
 
 
 def cmd_reset(args: argparse.Namespace) -> None:
@@ -1318,7 +1378,15 @@ def main() -> None:
         "pnr":    cmd_pnr,
         "admin":  cmd_admin,
     }
-    dispatch[args.cmd](args)
+    try:
+        dispatch[args.cmd](args)
+    except KeyboardInterrupt:
+        # Ctrl-C: whatever had to be undone (a build container, a job, a
+        # board) was undone, and said so, on the way out. App code used from
+        # a user's own script still raises KeyboardInterrupt to it; only the
+        # mrg command turns it into one line.
+        print("mrg: interrupted", file=sys.stderr, flush=True)
+        sys.exit(130)
 
 
 if __name__ == "__main__":

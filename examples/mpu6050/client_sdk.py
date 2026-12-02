@@ -29,7 +29,12 @@ class Regs(mrg.cloud.RegisterMap):
     ID = ID
 
 
-app = mrg.cloud.App("mpu6050", design="examples/mpu6050/design.py", registers=Regs)
+app = mrg.cloud.App(
+    "mpu6050",
+    design="examples/mpu6050/design.py",
+    registers=Regs,
+    peripherals=["mpu6050"],  # a board with the GY-521 on J39
+)
 
 
 def run(t):

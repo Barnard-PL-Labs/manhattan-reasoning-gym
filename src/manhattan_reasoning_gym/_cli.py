@@ -840,9 +840,13 @@ def _print_stack(boards: list[dict]) -> None:
 
 
 def _set_online_and_report(
-    fpga_id: int, online: bool, api_key: str, api_url: str
+    fpga_id: int, online: bool, api_key: str, api_url: str, reason: str | None = None
 ) -> None:
-    d = _admin_call(lambda: _client.set_fpga_online(fpga_id, online, api_key, api_url))
+    d = _admin_call(
+        lambda: _client.set_fpga_online(
+            fpga_id, online, api_key, api_url, reason=reason
+        )
+    )
     if online:
         print(f"  FPGA {fpga_id} is {_c('online', _GREEN)}: back in the build rotation")
     else:
@@ -882,8 +886,14 @@ def _admin_interactive(api_key: str, api_url: str) -> None:
         except (EOFError, KeyboardInterrupt):
             print()
             return
-        if ok:
-            _set_online_and_report(fpga_id, online, api_key, api_url)
+        if not ok:
+            continue
+        try:
+            reason = input("  Note for the audit log (optional): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        _set_online_and_report(fpga_id, online, api_key, api_url, reason or None)
 
 
 def cmd_admin(args: argparse.Namespace) -> None:
@@ -891,11 +901,16 @@ def cmd_admin(args: argparse.Namespace) -> None:
     if args.action in ("online", "offline"):
         if not args.fpga_ids:
             sys.exit(f"error: 'mrg admin {args.action}' needs at least one FPGA id")
+        reason = (getattr(args, "reason", None) or "").strip() or None
         for fpga_id in args.fpga_ids:
-            _set_online_and_report(fpga_id, args.action == "online", api_key, api_url)
+            _set_online_and_report(
+                fpga_id, args.action == "online", api_key, api_url, reason
+            )
         return
     if args.fpga_ids:
         sys.exit("error: FPGA ids go after 'online' or 'offline'")
+    if getattr(args, "reason", None):
+        sys.exit("error: --reason goes with 'online' or 'offline'")
     if args.json:
         boards = _admin_call(lambda: _client.admin_list_fpgas(api_key, api_url))
         print(json.dumps(boards, indent=2))
@@ -1220,6 +1235,10 @@ def main() -> None:
     adm_p.add_argument("action", nargs="?", choices=["online", "offline"],
                        help="bring the given boards online, or take them offline")
     adm_p.add_argument("fpga_ids", nargs="*", type=int, metavar="FPGA_ID")
+    adm_p.add_argument("--reason", "--note", dest="reason", metavar="TEXT",
+                       help="with online/offline: a note kept with the change "
+                            "in the server's audit log (why it was taken "
+                            "offline, what was checked before bringing it back)")
     adm_p.add_argument("--json", action="store_true",
                        help="print the stack as raw JSON instead")
 

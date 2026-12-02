@@ -801,7 +801,14 @@ def summarize_build(
     # inside a stage as "<stage>/<tool>".
     times = _stage_times(timeline)
     stages = [(name, t) for name, t in times if "/" not in name]
-    tools = [(name.split("/", 1)[1], t) for name, t in times if "/" in name]
+    # A tool can run more than once in a stage (some gateware builds run a
+    # sub-second yosys before synthesis, which read as "yosys 0s, yosys 22s"):
+    # one entry per tool, the runs' total, in order of first run.
+    tools: dict[str, float] = {}
+    for name, t in times:
+        if "/" in name:
+            tool = name.split("/", 1)[1]
+            tools[tool] = tools.get(tool, 0.0) + t
     if stages:
         total = sum(t for _, t in stages)
         parts.append(
@@ -811,7 +818,8 @@ def summarize_build(
         )
     if tools:
         parts.append(
-            "  tools: " + ", ".join(f"{name} {_fmt_seconds(t)}" for name, t in tools)
+            "  tools: "
+            + ", ".join(f"{name} {_fmt_seconds(t)}" for name, t in tools.items())
         )
     if fmax:
         parts.append("  timing:")

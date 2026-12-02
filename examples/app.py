@@ -6,8 +6,9 @@ Run with:
 
 ``mrg run`` imports this file, programs the FPGA with ``design`` (first run
 ~2-3 min), then calls the ``@app.local_entrypoint()`` function. The bitstream
-is built on this machine when Docker is running, else in the cloud (it prints
-one line saying so); ``--local`` / ``--cloud`` choose explicitly. The board
+is built on this machine in Docker by default; without a usable Docker it
+stops and says how to fix that, and builds in the cloud only when asked
+(``--cloud``, ``App(..., local=False)`` or ``MRG_BUILD=cloud``). The board
 stays reserved to you after the entrypoint returns — keep iterating with
 ``mrg run examples/app.py --no-program`` / ``mrg read`` / ``mrg write``, and
 free it with ``mrg reset`` (or ``app.release()``) when done.

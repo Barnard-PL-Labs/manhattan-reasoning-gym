@@ -25,12 +25,21 @@ The old flat names (``mrg.App``, ``mrg.synth``, ``mrg.promote``, ``mrg.secret``,
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _version
+
+try:
+    __version__ = _version("manhattan-reasoning-gym")
+except PackageNotFoundError:  # running from a source tree, not installed
+    __version__ = "0+unknown"
+
 # Always present — the sandboxed-agent surface.
 from . import build, sandbox
 from .build import SandboxUnavailableError, pnr, synth
 from .sandbox import promote
 
 __all__ = [
+    "__version__",
     "build",
     "sandbox",
     "synth",

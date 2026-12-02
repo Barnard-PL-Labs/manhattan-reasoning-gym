@@ -65,10 +65,16 @@ class BuildProgress:
 
     It never names a board: the server picks one once the build finishes, and
     which one it is stays the server's business.
+
+    ``flash_only``: the bitstream was built on this machine and uploaded, so
+    the job only flashes it.
     """
 
-    def __init__(self, name: str, stream: TextIO | None = None) -> None:
+    def __init__(
+        self, name: str, stream: TextIO | None = None, *, flash_only: bool = False
+    ) -> None:
         self.name = name
+        self.flash_only = flash_only
         self.stream = stream or sys.stdout
         self.color = self.stream.isatty()
         self.start = time.monotonic()
@@ -82,10 +88,11 @@ class BuildProgress:
     def _phase(self, status: str) -> str:
         """Human phase label for a raw job status, given what's known so far.
 
-        ``running`` covers both the build and the flash onto a board.
+        ``running`` covers both the build and the flash onto a board (only
+        the flash, for a bitstream built here).
         """
         if status == "running":
-            return "building and flashing"
+            return "flashing" if self.flash_only else "building and flashing"
         return status
 
     def _shimmer(self, text: str, elapsed: float) -> str:
@@ -116,12 +123,16 @@ class BuildProgress:
         self.stream.write(line)
         self.stream.flush()
 
-    def finish(self, *_: object) -> None:
+    def finish(self, *_: object, session: str | None = None) -> None:
+        """The "ready" line; ``session`` adds the session id's first 8
+        characters (as ``mrg status`` shows it)."""
         elapsed = time.monotonic() - self.start
         if self.color:
             self.stream.write(_CLEAR_LINE)
         mark = self._c("✓", _GREEN, _BOLD)
         tail = f"· {self.name} · {elapsed:.1f}s"
+        if session:
+            tail += f" · session {session[:8]}"
         self.stream.write(f"{mark} {self._c('ready', _BOLD)} {self._c(tail, _DIM)}\n")
         self.stream.flush()
 

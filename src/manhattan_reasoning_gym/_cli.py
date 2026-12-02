@@ -258,11 +258,13 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.session_id = _resolve_session(wanted, app.api_key, app.api_url)
         app._programmed = True
     else:
-        from ._build_choice import LocalBuildUnavailable
+        from ._build_choice import BuildModeError, LocalBuildUnavailable
 
         try:
             app._program()
         except LocalBuildUnavailable as exc:
+            sys.exit(f"error: {exc.cli_message()}")
+        except (BuildModeError, _app.UnknownPeripheral) as exc:
             sys.exit(f"error: {exc}")
 
     app._entrypoint()
@@ -361,6 +363,7 @@ def _resolve_session(wanted: str | None, api_key: str, api_url: str) -> str:
     except requests.HTTPError as exc:
         _request_failed(exc)
     ids = [s["session_id"] for s in sessions]
+    by_id = {s["session_id"]: s for s in sessions}
     if wanted is not None:
         ids = [i for i in ids if i.startswith(wanted)]
         if len(ids) == 1:
@@ -379,8 +382,18 @@ def _resolve_session(wanted: str | None, api_key: str, api_url: str) -> str:
         sys.exit(
             "error: you don't hold a board right now. 'mrg run' gets you one."
         )
-    listed = ", ".join(_short(i) for i in ids)
-    sys.exit(f"error: you hold several sessions ({listed}); pick one with --session.")
+    now = datetime.now(UTC)
+    lines = []
+    for i in ids:
+        s = by_id[i]
+        line = f"  {_short(i)}  held for {_elapsed_since(s.get('created_at'), now)}"
+        if s.get("peripherals"):
+            line += f"  board has: {', '.join(s['peripherals'])}"
+        lines.append(line)
+    sys.exit(
+        "error: you hold several sessions; pick one with --session:\n"
+        + "\n".join(lines)
+    )
 
 
 def _without_board(value):
@@ -464,6 +477,11 @@ def _print_fleet(fpgas: list[dict], now: datetime) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
+    positional = getattr(args, "session_arg", None)
+    if positional is not None:
+        if getattr(args, "session", None) not in (None, positional):
+            sys.exit("error: give the session once (SESSION or --session ID)")
+        args.session = positional  # `mrg status <id>`
     api_key, api_url = _creds_optional(args)
     now = datetime.now(UTC)
     board = getattr(args, "board", None)
@@ -930,6 +948,12 @@ def cmd_pnr(args: argparse.Namespace) -> None:
 
 # ── parser ───────────────────────────────────────────────────────────────────
 
+def _package_version() -> str:
+    from . import __version__
+
+    return __version__
+
+
 def main() -> None:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--api-key", default=None, metavar="KEY",
@@ -948,6 +972,8 @@ def main() -> None:
         prog="mrg",
         description="Manhattan Reasoning Gym — program and control FPGAs from the CLI.",
     )
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {_package_version()}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # login
@@ -1089,9 +1115,11 @@ def main() -> None:
     # status [session]
     st_p = sub.add_parser("status", parents=[common, board_opt],
                           help="show your sessions (all, or one if given)")
-    st_p.add_argument("session", nargs="?", default=None,
+    st_p.add_argument("session_arg", nargs="?", default=None, metavar="SESSION",
                       help="session id or its first 8 characters "
                            "(omit for all of yours)")
+    st_p.add_argument("--session", default=None, metavar="ID",
+                      help="same as SESSION")
     st_p.add_argument("--boards", action="store_true",
                       help="operators only: every board, by number")
     st_p.add_argument("--json", action="store_true",

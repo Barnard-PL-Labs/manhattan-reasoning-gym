@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `mrg --version` prints the installed SDK version, and
+  `manhattan_reasoning_gym.__version__` holds it.
+- `mrg run` prints the job's short id when it starts waiting for the board
+  (`[name] job 9f8e7d6c`; `mrg job`/`logs`/`cancel` take it) and the
+  session's short id on the ready line (`✓ ready · name · 12.3s · session
+  1a2b3c4d`), as `mrg status` shows them.
+- `mrg status --session ID`, the same as `mrg status ID`, like `run` and
+  `reset` take it.
+
+### Changed
+
+- A bad `$MRG_BUILD` and an unknown `--peripheral` make `mrg run` print one
+  `error: ...` line and exit 1 instead of a traceback. In Python they raise
+  `_build_choice.BuildModeError` and `_app.UnknownPeripheral`, both
+  `ValueError`s as before.
+- The no-Docker error says how to start Docker ("macOS: open -a Docker",
+  "Linux: sudo systemctl start docker"), and with `$DOCKER_HOST` or
+  `$DOCKER_CONTEXT` set it names where it looked ("can't reach the Docker
+  daemon at <host> (from $DOCKER_HOST)") or that the context doesn't exist.
+  In Python, `LocalBuildUnavailable` names `App(..., local=False)` first;
+  `mrg run` still names `--cloud` first.
+- After a local build is uploaded the progress line says `flashing`, not
+  `building and flashing`.
+- When the server makes a finished local build wait for another of yours
+  (`402 build_in_flight`, from servers that allow one local build in flight
+  per user), the line says the bitstream is built and only flashing waits:
+  `bitstream built; waiting to flash it: ... (retrying in 15s)`. The retry
+  stays for those servers; newer ones run any number of flash-identity
+  local builds at once.
+- When you hold several sessions and don't pick one (`mrg reset`, `read`,
+  `write`, `run --no-program`), the error lists each with how long you've
+  held it and its board's peripherals.
+
+### Fixed
+
+- The local build summary's `tools:` line lists each tool once with the
+  total of its runs (it showed `yosys 0s, yosys 22s` when the build ran a
+  short yosys before synthesis).
+- Docstrings and docs that still said auto builds in the cloud without
+  Docker (`App`, `examples/app.py`, README, `examples/multi_file`).
+
 ## 0.6.1 (2026-12-02)
 
 ### Changed

@@ -372,6 +372,26 @@ def test_summary_uses_the_final_reports_and_skips_unused_resources():
     ]
 
 
+def test_summary_lists_each_tool_once_with_its_runs_total():
+    # A sub-second yosys run before synthesis used to show as
+    # "yosys 0s, yosys 22s".
+    timeline = "\n".join(
+        json.dumps({"stage": st, "event": ev, "at": at, "detail": None})
+        for st, ev, at in [
+            ("build_gateware", "started", 0.0),
+            ("build_gateware/yosys", "started", 1.0),
+            ("build_gateware/yosys", "finished", 1.05),
+            ("build_gateware/yosys", "started", 2.0),
+            ("build_gateware/yosys", "finished", 24.0),
+            ("build_gateware/nextpnr-ecp5", "started", 24.0),
+            ("build_gateware/nextpnr-ecp5", "finished", 48.0),
+            ("build_gateware", "finished", 50.0),
+        ]
+    )
+    text = _local_bitstream.summarize_build(LITEX_LOG, timeline)
+    assert "  tools: yosys 22s, nextpnr-ecp5 24s" in text.splitlines()
+
+
 def test_summary_is_empty_without_reports():
     assert _local_bitstream.summarize_build("Info: nothing here\n", TIMELINE) == ""
 
@@ -829,7 +849,9 @@ def test_build_first_waits_out_a_full_server(monkeypatch, tmp_path, local_app):
     assert events[-1] == "poll"
 
 
-def test_build_first_waits_for_its_own_other_build(monkeypatch, tmp_path, local_app):
+def test_build_first_waits_for_its_own_other_build(
+    monkeypatch, tmp_path, local_app, capsys
+):
     # Builds hold nothing on the server, so two local runs can build at once;
     # the second must not throw its bitstream away on 402 build_in_flight.
     events = []
@@ -843,6 +865,10 @@ def test_build_first_waits_for_its_own_other_build(monkeypatch, tmp_path, local_
         ("reserve", True),
     ]
     assert events[-1] == "poll"
+    # The line says the bitstream is done and only flashing waits.
+    out = capsys.readouterr().out
+    assert "bitstream built; waiting to flash it:" in out
+    assert "another is still in flight (retrying in 15s)" in out
 
 
 def test_build_first_gives_up_after_the_retry_window(

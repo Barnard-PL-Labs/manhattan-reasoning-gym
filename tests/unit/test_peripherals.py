@@ -124,7 +124,7 @@ def test_app_normalizes_names(design):
 
 def test_program_checks_then_submits_the_request(server, design, monkeypatch):
     app = _app.App("t", design=design, api_key="k", peripherals=["mpu6050"])
-    monkeypatch.setattr(app, "_wait_for_board", lambda job_id: None)
+    monkeypatch.setattr(app, "_wait_for_board", lambda job_id, **kw: None)
     app._program()
     assert server["get"].endswith("/peripherals")
     (_, kwargs), = server["posts"]
@@ -148,7 +148,7 @@ def test_program_refuses_a_server_that_would_ignore_the_request(server, design):
 
 def test_program_without_peripherals_skips_the_check(server, design, monkeypatch):
     app = _app.App("t", design=design, api_key="k")
-    monkeypatch.setattr(app, "_wait_for_board", lambda job_id: None)
+    monkeypatch.setattr(app, "_wait_for_board", lambda job_id, **kw: None)
     app._program()
     assert "get" not in server
 
@@ -204,7 +204,7 @@ def test_a_local_build_sends_the_request(monkeypatch, design):
 def test_asking_for_standard_equipment_asks_for_nothing(server, design, monkeypatch):
     """Every board has the Ethernet module: it isn't refused, and isn't sent."""
     app = _app.App("t", design=design, api_key="k", peripherals=["lan8720", "mpu6050"])
-    monkeypatch.setattr(app, "_wait_for_board", lambda job_id: None)
+    monkeypatch.setattr(app, "_wait_for_board", lambda job_id, **kw: None)
     app._program()
     (_, kwargs), = server["posts"]
     assert kwargs["data"]["peripherals"] == "mpu6050"

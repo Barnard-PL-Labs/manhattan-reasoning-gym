@@ -4,10 +4,21 @@
 
 ### Added
 
+- Board peripherals: `App(..., peripherals=["mpu6050"])` or `mrg run
+  --peripheral mpu6050` gets you a board with that peripheral wired to it,
+  and `mrg peripherals` lists them with their pins and how many boards are
+  free (`_client.list_peripherals`), plus the standard equipment every board
+  has (the LAN8720 Ethernet on J40, which needs no request). Without one you
+  get a plain board, or one with peripherals when no plain board is free and
+  nobody is waiting for them. `mrg status` shows a session's peripherals. A
+  name no board has (or whose boards are all out of service), or a server
+  too old to honour the request, is refused before anything is built. The design drives the pins through user GPIO
+  (see `examples/mpu6050`).
+
 - `examples/mpu6050`: read an MPU-6050 (GY-521) on header J39 over I2C. The
   design is an open-drain I2C sequencer on the user GPIO ports (optional
   `gpio_i` / `gpio_o` / `gpio_oe`); the host composes the transactions. It
-  needs a build image with user GPIO (mrg-sandbox `feat/user-gpio`).
+  needs a build image with user GPIO (mrg-sandbox #43).
 - `App.abort()` cuts short a `read`/`write` blocked waiting for the board's
   reply: call it from another thread (a watchdog timer, say) and the blocked
   call raises `mrg.cloud.CallAborted`, a `ConnectionError`, at once. It is

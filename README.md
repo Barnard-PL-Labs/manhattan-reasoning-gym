@@ -236,6 +236,29 @@ hold more than one, choose with `--session ID` (the 8-character prefix is
 enough). A session's id stops working the moment it ends, and the next build
 gets a new one.
 
+### Board peripherals
+
+Some boards have extra hardware wired to a header, such as an MPU-6050 IMU.
+`mrg peripherals` lists what you can ask for, how many boards have it, how
+many are free, and where its signals are wired (FPGA ball and header pin).
+It also lists what every board has, such as the LAN8720 Ethernet module on
+J40: that's standard equipment, so there's nothing to ask for. To ask for a peripheral:
+
+```python
+app = mrg.App("imu_test", design="design.py", peripherals=["mpu6050"])
+```
+
+or `mrg run design_app.py --peripheral mpu6050`. You get a board with every
+peripheral you asked for. If you don't ask for any, you get a board with
+none when one is free. When none is, you may get a board with a peripheral
+that nobody is waiting for. `mrg status` shows a session's peripherals. If
+every matching board is busy, the build waits for one. A name no board has,
+or one whose boards are all out of service, is refused before anything is
+built.
+
+Your design reaches the peripheral's pins through the user GPIO ports on
+header J39; `examples/mpu6050` reads the IMU this way.
+
 ### Where the bitstream is built: local by default
 
 `mrg run` builds the bitstream on your machine and uses the cloud only to
@@ -450,6 +473,8 @@ mrg run   <file.py> [--local | --cloud] [--build-dir DIR] [--build-timeout SECON
                                             # build here if Docker runs, else in the cloud;
                                             # --local / --cloud force one
 mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter
+mrg run   <file.py> --peripheral NAME       # a board with this peripheral (repeatable)
+mrg peripherals [--json]                    # peripherals you can ask for, with pins
 mrg status [SESSION] [--json]
 mrg jobs [--status queued|running|complete|failed|cancelled]
          [--type build|run|reset|all] [-n N | --all] [--json]

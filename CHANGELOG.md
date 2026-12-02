@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.3 (2026-12-02)
 
 ### Added
 - Local builds reuse the previous build in the build folder when nothing

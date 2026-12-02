@@ -929,8 +929,7 @@ def _reserve_after_build(
                 if bitstream is None:
                     raise
                 raise _client.LocalBuildAPIError(
-                    exc.status, exc.code,
-                    f"{exc.message}. The bitstream was built and kept at {bitstream}",
+                    exc.status, exc.code, exc.message, bitstream=bitstream,
                 ) from exc
         print(
             f"[{name}] bitstream built; waiting to flash it: {reason} "

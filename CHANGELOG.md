@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- `mrg run` prints the server's refusal as one `error: ...` line and exits 1
+  instead of a traceback: the board quota (`429 board_quota_exceeded`),
+  billing and account refusals, no build capacity, whether from a local
+  build (`_client.LocalBuildAPIError`) or a cloud submit (`requests.HTTPError`
+  with the server's error code), and a missing or bad API key (401). The
+  board quota adds "see 'mrg status'; 'mrg reset --session ID' releases a
+  board, 'mrg cancel JOB' cancels a build", and a refusal after a local build
+  says where the built bitstream was kept. Errors without the server's error
+  code (a crash, a proxy's page) keep their traceback.
+- `_client.LocalBuildAPIError` has `bitstream` (the path of a bitstream built
+  before the refusal, else None); `message` is now the server's message
+  alone, and the error's text says where the bitstream is, as before.
+
 ## 0.6.2 (2026-12-02)
 
 ### Added

@@ -220,29 +220,63 @@ def submit(
 
 
 class LocalBuildAPIError(RuntimeError):
-    """The server refused a local-build call; ``code`` is its error code."""
+    """The server refused a local-build call; ``code`` is its error code.
 
-    def __init__(self, status: int, code: str, message: str) -> None:
-        super().__init__(f"{message} ({status} {code})")
+    ``message`` is the server's message. ``bitstream``, when set, is the
+    bitstream this machine built before the refusal: it stays in the build
+    folder, and the error says where.
+    """
+
+    def __init__(
+        self, status: int, code: str, message: str, *, bitstream=None
+    ) -> None:
+        text = message
+        if bitstream is not None:
+            text = (
+                f"{message.rstrip('. ')}. The bitstream was built and kept at "
+                f"{bitstream}"
+            )
+        super().__init__(f"{text} ({status} {code})")
         self.status = status
         self.code = code
         self.message = message
+        self.bitstream = bitstream
+
+
+def _error_detail(resp) -> dict:
+    """The ``detail`` of an error response as a dict (empty if it has none)."""
+    try:
+        detail = resp.json().get("detail") or {}
+    except (ValueError, AttributeError):
+        detail = {}
+    if not isinstance(detail, dict):
+        detail = {"message": str(detail)}
+    return detail
 
 
 def _raise_api_error(resp) -> None:
     if resp.ok:
         return
-    try:
-        detail = resp.json().get("detail") or {}
-    except ValueError:
-        detail = {}
-    if not isinstance(detail, dict):
-        detail = {"message": str(detail)}
+    detail = _error_detail(resp)
     raise LocalBuildAPIError(
         resp.status_code,
         detail.get("error", "http_error"),
         detail.get("message", resp.reason or "request failed"),
     )
+
+
+def server_refusal(resp) -> tuple[int, str, str] | None:
+    """``(status, code, message)`` when ``resp`` is one of the server's own
+    refusals (a ``detail`` with an ``error`` code and a ``message``, as the
+    board quota, billing and account checks send), else None: an error with
+    no such detail (a proxy's page, a validation dump, a crash) is not one."""
+    if resp is None or resp.ok:
+        return None
+    detail = _error_detail(resp)
+    code, message = detail.get("error"), detail.get("message")
+    if not isinstance(code, str) or not code or not isinstance(message, str):
+        return None
+    return resp.status_code, code, message
 
 
 #: Added to CLIENT_FEATURES by a local build whose bitstream carries the

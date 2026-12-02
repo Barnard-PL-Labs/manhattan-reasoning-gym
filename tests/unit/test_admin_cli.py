@@ -20,8 +20,10 @@ STACK = [
 ]
 
 
-def _args(action=None, fpga_ids=(), json=False):
-    return argparse.Namespace(action=action, fpga_ids=list(fpga_ids), json=json)
+def _args(action=None, fpga_ids=(), json=False, reason=None):
+    return argparse.Namespace(
+        action=action, fpga_ids=list(fpga_ids), json=json, reason=reason
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -63,7 +65,7 @@ def test_stack_shows_each_boards_recent_errors(monkeypatch, capsys):
 
 @pytest.mark.parametrize("action,online", [("offline", False), ("online", True)])
 def test_online_offline_toggle_each_board(monkeypatch, capsys, action, online):
-    calls = Mock(side_effect=lambda i, o, *a: {"fpga_id": i, "state": "idle"})
+    calls = Mock(side_effect=lambda i, o, *a, **k: {"fpga_id": i, "state": "idle"})
     monkeypatch.setattr(_client, "set_fpga_online", calls)
     _cli.cmd_admin(_args(action, [4, 2]))
     assert [c.args[:2] for c in calls.call_args_list] == [(4, online), (2, online)]
@@ -72,7 +74,7 @@ def test_online_offline_toggle_each_board(monkeypatch, capsys, action, online):
 
 def test_offline_of_a_busy_board_says_the_session_finishes(monkeypatch, capsys):
     monkeypatch.setattr(
-        _client, "set_fpga_online", lambda *a: {"fpga_id": 0, "state": "reserved"}
+        _client, "set_fpga_online", lambda *a, **k: {"fpga_id": 0, "state": "reserved"}
     )
     _cli.cmd_admin(_args("offline", [0]))
     assert "current session finishes first" in capsys.readouterr().out
@@ -93,7 +95,7 @@ def test_non_admin_gets_a_clean_refusal(monkeypatch):
 
 
 def test_unknown_board_reports_the_servers_message(monkeypatch):
-    def missing(*a):
+    def missing(*a, **k):
         raise _http_error(
             404, b'{"detail": {"message": "FPGA 9 is not a live board."}}'
         )
@@ -107,10 +109,12 @@ def test_interactive_toggle_confirms_then_flips(monkeypatch, capsys):
     monkeypatch.setattr(_client, "admin_list_fpgas", lambda *a: STACK)
     calls = Mock(return_value={"fpga_id": 4, "state": "error"})
     monkeypatch.setattr(_client, "set_fpga_online", calls)
-    answers = iter(["4", "y", "q"])
+    answers = iter(["4", "y", "checked: 5/5 flashes", "q"])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
     _cli._admin_interactive("key", "https://example")
-    calls.assert_called_once_with(4, True, "key", "https://example")  # 4 was offline
+    calls.assert_called_once_with(  # 4 was offline
+        4, True, "key", "https://example", reason="checked: 5/5 flashes"
+    )
 
 
 def test_interactive_declined_confirmation_changes_nothing(monkeypatch):
@@ -121,3 +125,39 @@ def test_interactive_declined_confirmation_changes_nothing(monkeypatch):
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
     _cli._admin_interactive("key", "https://example")
     calls.assert_not_called()
+
+
+def test_reason_goes_with_each_change(monkeypatch):
+    calls = Mock(return_value={"fpga_id": 6, "state": "idle"})
+    monkeypatch.setattr(_client, "set_fpga_online", calls)
+    _cli.cmd_admin(_args("online", [6], reason="  5/5 flashes OK  "))
+    calls.assert_called_once_with(
+        6, True, "key", "https://example", reason="5/5 flashes OK"
+    )
+
+
+def test_reason_without_an_action_is_an_error():
+    with pytest.raises(SystemExit, match="--reason goes with"):
+        _cli.cmd_admin(_args(reason="x"))
+
+
+def test_client_sends_the_reason_as_json(monkeypatch):
+    sent = {}
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"fpga_id": 6}
+
+    def post(url, **kw):
+        sent.update(url=url, **kw)
+        return Resp()
+
+    monkeypatch.setattr(_client.requests, "post", post)
+    _client.set_fpga_online(6, False, "k", "https://x", reason="flaky")
+    assert sent["url"] == "https://x/fpga/6/offline"
+    assert sent["json"] == {"reason": "flaky"}
+    _client.set_fpga_online(6, True, "k", "https://x")
+    assert sent["json"] is None

@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `mrg admin online|offline <ids> --reason TEXT` (alias `--note`) and
+  `_client.set_fpga_online(..., reason=...)` keep a note with the change in
+  the server's audit log; the interactive `mrg admin` asks for one after the
+  confirmation. A server without audited availability ignores it.
 
 - `mrg --version` prints the installed SDK version, and
   `manhattan_reasoning_gym.__version__` holds it.

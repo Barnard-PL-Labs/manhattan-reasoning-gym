@@ -581,12 +581,22 @@ def admin_list_fpgas(api_key: str, api_url: str) -> list[dict]:
     return resp.json()
 
 
-def set_fpga_online(fpga_id: int, online: bool, api_key: str, api_url: str) -> dict:
-    """Bring a board into, or take it out of, the build rotation (admin-only)."""
+def set_fpga_online(
+    fpga_id: int,
+    online: bool,
+    api_key: str,
+    api_url: str,
+    reason: str | None = None,
+) -> dict:
+    """Bring a board into, or take it out of, the build rotation (admin-only).
+
+    ``reason`` is a note kept with the change in the server's audit log (a
+    server without audited availability ignores it)."""
     action = "online" if online else "offline"
     resp = requests.post(
         f"{api_url}/fpga/{fpga_id}/{action}",
         headers={"X-API-Key": api_key},
+        json={"reason": reason} if reason else None,
         timeout=15.0,
     )
     resp.raise_for_status()

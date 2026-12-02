@@ -265,8 +265,9 @@ class App:
         # --local`): build in the pinned image, upload, then the server
         # flashes it exactly like a cloud build. False: on the build server
         # (`mrg run --cloud`). None (default): $MRG_BUILD (local, cloud,
-        # auto), else auto -- local when Docker is usable, else the cloud
-        # with a one-line note. See _build_choice.
+        # auto), else auto -- local when Docker is usable, else an error
+        # saying how to fix it; the cloud builds only when asked for. See
+        # _build_choice.
         self.local = local
         self.design = design
         self.sources = None if sources is None else list(sources)
@@ -454,10 +455,12 @@ class App:
 
         ``auto`` (the build mode wasn't chosen): if the build image can't be
         had (say, offline with no copy here) or can't build a source bundle
-        (an older ``$MRG_LOCAL_BUILD_IMAGE``), say so and return False so the
-        caller builds in the cloud. Returns True once the board is flashed.
+        (an older ``$MRG_LOCAL_BUILD_IMAGE``), raise
+        ``_build_choice.LocalBuildUnavailable``, which also says how to build
+        in the cloud; an explicit local build raises the underlying error.
+        Returns True once the board is flashed.
         """
-        from . import _docker, _local_bitstream
+        from . import _build_choice, _docker, _local_bitstream
         from ._local_build import SandboxUnavailableError
         from ._project import source_bundle
 
@@ -490,10 +493,7 @@ class App:
         except SandboxUnavailableError as exc:
             if not auto:
                 raise
-            print(
-                f"[{self.name}] {exc} Building in the cloud instead.", flush=True
-            )
-            return False
+            raise _build_choice.unavailable(str(exc)) from exc
         if self._bundle is not None and not _local_bitstream.supports_bundles(
             image, self._platform
         ):
@@ -506,8 +506,10 @@ class App:
                     f"{why}. Use the image this SDK pins (unset "
                     "$MRG_LOCAL_BUILD_IMAGE), or build in the cloud (--cloud)."
                 )
-            print(f"[{self.name}] {why}: building in the cloud.", flush=True)
-            return False
+            raise _build_choice.unavailable(
+                f"{why}. Use the image this SDK pins (unset "
+                "$MRG_LOCAL_BUILD_IMAGE)"
+            )
         placeholder = _local_bitstream.identity_placeholder(image, self._platform)
         if placeholder is None:
             self._program_local_slot_first(image)

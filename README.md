@@ -262,34 +262,36 @@ header J39; `examples/mpu6050` reads the IMU this way.
 ### Where the bitstream is built: local by default
 
 `mrg run` builds the bitstream on your machine and uses the cloud only to
-flash and run it whenever Docker is usable, for single- and multi-file
-designs alike. Otherwise it builds in the cloud, as before, and prints one line saying
-why, for example:
+flash and run it, for single- and multi-file designs alike. It needs Docker
+for that. Without Docker it builds nowhere: it stops and says how to fix it,
+for example:
 
 ```
-[my_design] Docker not found: building in the cloud. Install Docker to build locally (--cloud or MRG_BUILD=cloud skips this check).
+error: Docker not found. mrg run builds on this machine by default: install Docker (https://docs.docker.com/get-docker/) and run this again. To build in the cloud instead, pass --cloud (App(..., local=False)) or set MRG_BUILD=cloud.
 ```
+
+The cloud builds only when you ask for it:
 
 | Choice | Builds |
 |---|---|
-| nothing (auto) | locally if Docker answers, else in the cloud |
+| nothing (auto) | locally; fails with the reason if Docker or the build image isn't usable |
 | `mrg run --local`, `App(..., local=True)` | locally, or fails with the reason |
 | `mrg run --cloud`, `App(..., local=False)` | in the cloud, without checking Docker |
 | `$MRG_BUILD=local\|cloud\|auto` | the default when neither the flag nor `local=` is given |
 
 The flag or `local=` wins over `$MRG_BUILD`, which wins over auto. Auto's
 check is one `docker info` (it never pulls the image, prompts or waits on
-input), so services and CI without Docker keep building in the cloud. If the
-build image can't be pulled (offline, say) auto builds in the cloud too; an
-explicit `--local` fails instead.
+input before deciding). Services and CI without Docker should set
+`MRG_BUILD=cloud` or pass `local=False`. In Python the failure is
+`mrg.cloud.LocalBuildUnavailable` (a `RuntimeError`).
 
 A multi-file design (one that `--source`, `--include-dir`, or discovery finds
 more files for) is built locally from the same source bundle the cloud would
 receive, so it builds exactly the files a cloud build would, including ones
 outside the design's folder (`include_dir=".."`). The bundle is kept as
 `project.zip` in the build folder. Only a build image too old to build
-bundles (a custom `$MRG_LOCAL_BUILD_IMAGE`) sends a multi-file design to the
-cloud in auto mode, with a one-line note; `--local` then fails.
+bundles (a custom `$MRG_LOCAL_BUILD_IMAGE`) can't build a multi-file design,
+and the build fails saying so.
 
 When auto picks a local build and the image isn't here yet, one line says the first build downloads
 it, then the pull shows its progress. If Docker has under 4 GB of memory
@@ -450,7 +452,7 @@ the variable.
 | `MRG_SYS_CLK_FREQ` | SoC compute clock in Hz (`App(sys_clk_freq=...)`, `--sys-clk`) | 50000000 |
 | `MRG_TIMING_TARGET_MHZ` | Place-and-route timing target in MHz (`App(timing_target_mhz=...)`, `--timing-target-mhz`) | the sys clock |
 | `MRG_SOLVE_CYCLE_COUNTER` | `1` builds the SoC with the solve-cycle counter (`App(solve_cycle_counter=...)`, `--solve-cycle-counter`) | off |
-| `MRG_BUILD` | Where `mrg run` builds: `local`, `cloud` or `auto` (`App(local=...)`, `--local`/`--cloud`) | `auto`: local when Docker is usable, else cloud |
+| `MRG_BUILD` | Where `mrg run` builds: `local`, `cloud` or `auto` (`App(local=...)`, `--local`/`--cloud`) | `auto`: local when Docker is usable, else an error (the cloud only when asked for) |
 | `MRG_BUILD_PLATFORM` | Docker platform for local builds, e.g. `linux/amd64` (`--platform`) | this machine's native platform |
 | `MRG_LOCAL_BUILD_IMAGE` | Image `mrg run --local` builds in | the pinned `mrg-sandbox@sha256:63d94415…` |
 | `MRG_SANDBOX_IMAGE` | Image `mrg synth`/`mrg pnr` run in | the pinned `mrg-sandbox@sha256:63d94415…` |

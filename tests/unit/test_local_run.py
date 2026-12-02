@@ -942,8 +942,10 @@ def test_image_without_bundle_support(monkeypatch, tmp_path, capsys, auto):
         monkeypatch.setattr(_local_bitstream, "resolve_image", lambda **k: "sha256:i")
         monkeypatch.setattr(_local_bitstream, "supports_bundles", lambda i, p: False)
         if auto:
-            assert app._program_local(auto=True) is False
-            assert "building in the cloud" in capsys.readouterr().out
+            from manhattan_reasoning_gym._build_choice import LocalBuildUnavailable
+
+            with pytest.raises(LocalBuildUnavailable, match="multi-file.*--cloud"):
+                app._program_local(auto=True)
         else:
             with pytest.raises(_local_bitstream.LocalBuildError, match="multi-file"):
                 app._program_local()

@@ -1,0 +1,38 @@
+name: notify-docs
+
+# Asks the docs site (ManhattanReasoning/manhattanreasoning-docs) to rebuild
+# when what it shows from this repo changes: the example pages (examples/*/
+# README.md on main) and the API reference (the latest v* release tag).
+#
+# Needs the DOCS_DISPATCH_TOKEN secret: a fine-grained personal access token
+# with access to the manhattanreasoning-docs repository only, permission
+# "Contents: Read and write" (what repository_dispatch requires). Without it
+# this workflow skips with a warning; rebuild the docs by hand instead
+# (docs repo: Actions -> deploy -> Run workflow).
+
+on:
+  push:
+    branches: [main]
+    paths: ["examples/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger the docs deploy
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::DOCS_DISPATCH_TOKEN is not set; the docs site was not asked to rebuild."
+            exit 0
+          fi
+          gh api repos/ManhattanReasoning/manhattanreasoning-docs/dispatches \
+            -f event_type=code-updated \
+            -f "client_payload[ref]=$GITHUB_REF" \
+            -f "client_payload[sha]=$GITHUB_SHA"
+          echo "Asked the docs site to rebuild for $GITHUB_REF ($GITHUB_SHA)."

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.2 (2026-12-02)
 
 ### Added
 - `mrg admin online|offline <ids> --reason TEXT` (alias `--note`) and

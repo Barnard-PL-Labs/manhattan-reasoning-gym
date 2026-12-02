@@ -11,12 +11,14 @@ from __future__ import annotations
 import os
 
 from ._app import App, RegisterMap
+from ._build_choice import LocalBuildUnavailable
 from ._client import ReclockError, get_session, list_sessions, release_session
 from ._transport import CallAborted
 
 __all__ = [
     "App",
     "CallAborted",
+    "LocalBuildUnavailable",
     "ReclockError",
     "RegisterMap",
     "get_session",

@@ -102,18 +102,20 @@ def test_auto_builds_locally_when_docker_is_usable(design):
 @pytest.mark.parametrize(
     ("reason", "hint"),
     [
-        ("Docker not found", "Install Docker to build locally"),
-        ("Docker isn't running", "Start Docker to build locally"),
-        ("no permission to use Docker", "Start Docker to build locally"),
+        ("Docker not found", "install Docker (https://docs.docker.com/get-docker/)"),
+        ("Docker isn't running", "start Docker and run this again"),
+        ("no permission to use Docker", "start Docker and run this again"),
     ],
 )
-def test_auto_without_docker_builds_in_the_cloud(design, reason, hint):
+def test_auto_without_docker_fails_and_says_how_to_fix(design, reason, hint):
+    """No silent cloud build: the cloud builds only when asked for."""
     probe = _build_choice.DockerProbe(False, reason)
-    choice = _choose(None, design, probe=lambda: probe)
-    assert (choice.local, choice.auto) == (False, True)
-    (note,) = choice.notes
-    assert note.startswith(f"{reason}: building in the cloud. {hint}")
-    assert "MRG_BUILD=cloud" in note and "\n" not in note
+    with pytest.raises(_build_choice.LocalBuildUnavailable) as err:
+        _choose(None, design, probe=lambda: probe)
+    msg = str(err.value)
+    head = f"{reason}. mrg run builds on this machine by default: {hint}"
+    assert msg.startswith(head)
+    assert "--cloud" in msg and "MRG_BUILD=cloud" in msg and "local=False" in msg
 
 
 @pytest.mark.parametrize(("mb", "warns"), [(2048, True), (3500, True),
@@ -211,20 +213,26 @@ def test_app_defaults_to_auto(app):
     assert app.local is None
 
 
-def test_no_docker_falls_back_to_cloud_with_one_line(
+def test_no_docker_fails_without_building_anywhere(
     monkeypatch, capsys, app, no_prompts
 ):
-    """A hosted caller without Docker: cloud build, one line, no prompt."""
+    """Without Docker, auto mode fails; nothing is submitted to the cloud."""
     monkeypatch.setattr(_build_choice.shutil, "which", lambda name: None)
     events = []
     _cloud(monkeypatch, events)
+    with pytest.raises(_build_choice.LocalBuildUnavailable, match="--cloud"):
+        app._program()
+    assert events == []
+    assert capsys.readouterr().out == ""
+
+
+def test_no_docker_with_local_false_builds_in_the_cloud(monkeypatch, app):
+    monkeypatch.setattr(_build_choice.shutil, "which", lambda name: None)
+    events = []
+    _cloud(monkeypatch, events)
+    app.local = False
     app._program()
     assert events == ["submit", ("wait", "job-1")]
-    out = capsys.readouterr().out.splitlines()
-    assert out == [
-        "[t] Docker not found: building in the cloud. Install Docker to build "
-        "locally (--cloud or MRG_BUILD=cloud skips this check)."
-    ]
 
 
 def test_mrg_build_cloud_is_silent(monkeypatch, capsys, app):
@@ -289,15 +297,16 @@ def test_explicit_local_has_no_download_heads_up(monkeypatch, capsys, app):
     assert "first local build" not in capsys.readouterr().out
 
 
-def test_auto_unavailable_image_falls_back_to_cloud(monkeypatch, capsys, app):
+def test_auto_unavailable_image_is_an_error(monkeypatch, app):
     events = []
     _cloud(monkeypatch, events)
     _local(monkeypatch, events, image_exc=SandboxUnavailableError(
         "local build image 'x' is not available (docker pull: offline)."
     ))
-    app._program()
-    assert events == ["resolve_image", "submit", ("wait", "job-1")]
-    assert "Building in the cloud instead." in capsys.readouterr().out
+    with pytest.raises(_build_choice.LocalBuildUnavailable) as err:
+        app._program()
+    assert events == ["resolve_image"]
+    assert "not available" in str(err.value) and "--cloud" in str(err.value)
 
 
 def test_explicit_local_unavailable_image_is_an_error(monkeypatch, app):

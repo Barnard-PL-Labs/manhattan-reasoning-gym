@@ -258,7 +258,12 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.session_id = _resolve_session(wanted, app.api_key, app.api_url)
         app._programmed = True
     else:
-        app._program()
+        from ._build_choice import LocalBuildUnavailable
+
+        try:
+            app._program()
+        except LocalBuildUnavailable as exc:
+            sys.exit(f"error: {exc}")
 
     app._entrypoint()
 
@@ -989,7 +994,8 @@ def main() -> None:
                             "pinned build image) and upload it; fail if that "
                             "can't be done. Default: $MRG_BUILD "
                             "(local|cloud|auto), else auto: local when Docker "
-                            "is usable, else cloud")
+                            "is usable, else an error (the cloud builds only "
+                            "with --cloud)")
     where.add_argument("--cloud", action="store_const", const=False,
                        dest="local",
                        help="build the bitstream on the build server")

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Auto mode (no `--local`/`--cloud`, no `local=`, no `$MRG_BUILD`) no longer
+  falls back to a cloud build. When Docker is missing or not running, or the
+  build image can't be pulled or can't build a multi-file design, `mrg run`
+  stops with one line saying why and how to fix it (install or start Docker,
+  or pass `--cloud` / set `MRG_BUILD=cloud`), and nothing is submitted. In
+  Python, `App._program()` raises `mrg.cloud.LocalBuildUnavailable`. The cloud
+  builds only when asked for: `--cloud`, `App(..., local=False)` or
+  `MRG_BUILD=cloud`. Services and CI without Docker need one of those.
+
 ## 0.6.0 (2026-12-02)
 
 The default build image is now mrg-sandbox `78f83a81342f` (user GPIO on header J39, structured nextpnr report).

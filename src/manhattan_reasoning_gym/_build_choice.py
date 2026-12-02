@@ -5,13 +5,15 @@
 
 - build locally when Docker answers (single- and multi-file designs alike:
   a multi-file design goes into the same source bundle a cloud build gets);
-- otherwise build in the cloud, with one line saying why and how to build
-  locally (or how to silence the line). ``App._program_local`` also falls
-  back when the build image can't be pulled or can't build a source bundle.
+- otherwise fail with ``LocalBuildUnavailable``, saying why and how to fix
+  it: install or start Docker, or ask for the cloud (``--cloud``,
+  ``local=False``, ``MRG_BUILD=cloud``). ``App._program_local`` fails the
+  same way when the build image can't be pulled or can't build a source
+  bundle. The cloud builds only when asked for.
 
-Auto never pulls the build image or prompts: the check is one
-``docker info`` call with a timeout, so a caller without Docker (a hosted
-service using the SDK, CI) gets a cloud build and one printed line.
+Auto never pulls the build image or prompts before deciding: the check is
+one ``docker info`` call with a timeout. A caller without Docker (a hosted
+service using the SDK, CI) must ask for the cloud.
 """
 
 from __future__ import annotations
@@ -42,8 +44,26 @@ PROBE_TIMEOUT_S = 10
 #: warns.
 MIN_BUILD_MEMORY_MB = 3584
 
-#: Silences the auto-mode notice and always builds in the cloud.
-_SILENCE = "--cloud or MRG_BUILD=cloud skips this check"
+#: How to build in the cloud instead, for auto-mode errors.
+CLOUD_HINT = (
+    "Please fix this rather than switching to the cloud: local builds are "
+    "preferred, as they are usually much faster and don't wait in the shared "
+    "cloud build queue. Only if Docker can't be used on this machine, build "
+    "in the cloud with --cloud (App(..., local=False)) or MRG_BUILD=cloud."
+)
+
+
+class LocalBuildUnavailable(RuntimeError):
+    """Auto mode (no build location chosen) can't build on this machine.
+
+    The message says why and how to fix it; the cloud is used only when
+    asked for (``--cloud``, ``local=False``, ``MRG_BUILD=cloud``).
+    """
+
+
+def unavailable(why: str) -> LocalBuildUnavailable:
+    """The auto-mode error for ``why``, with the cloud hint appended."""
+    return LocalBuildUnavailable(f"{why.rstrip('. ')}. {CLOUD_HINT}")
 
 
 @dataclass(frozen=True)
@@ -123,13 +143,14 @@ def choose(local: bool | None, *, probe=probe_docker) -> BuildChoice:
     docker = probe()
     if not docker.usable:
         hint = (
-            "Install Docker to build locally"
+            "install Docker (https://docs.docker.com/get-docker/) and run "
+            "this again"
             if docker.reason == "Docker not found"
-            else "Start Docker to build locally"
+            else "start Docker and run this again"
         )
-        return BuildChoice(local=False, auto=True, notes=(
-            f"{docker.reason}: building in the cloud. {hint} "
-            f"({_SILENCE}).",
-        ))
+        raise unavailable(
+            f"{docker.reason}. mrg run builds on this machine by default: "
+            f"{hint}"
+        )
     warn = memory_warning(docker.memory_mb)
     return BuildChoice(local=True, auto=True, notes=(warn,) if warn else ())

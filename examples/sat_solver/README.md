@@ -51,10 +51,11 @@ The design is sized at synthesis time:
 | Clauses | 20 | `MAX_CLAUSES` |
 | Literals per clause | 10 | `CLAUSE_LEN` |
 
-The variable index is packed into a 4-bit field, so **16 variables** is the
-ceiling without changing the literal encoding. Beyond that, brute force
-itself is the wall: the search is `2^n`, so it gets impractical well before
-that.
+So this build solves formulas of **up to 10 variables**. Raising `MAX_VARS`
+alone tops out at **15**: `n_vars` is written as a 4-bit field (0..15), and
+so is each literal's variable index, so going further means widening both
+register encodings. Beyond that, brute force itself is the wall: the search
+is `2^n`, so it gets impractical well before that.
 
 ## Register map
 
@@ -73,8 +74,8 @@ Wishbone region.
 
 Writing 0 to a literal register clears its `used` bit. Literal registers
 keep their value between solves, so clear any slot a new formula doesn't
-use. `client.py` does this by always writing all 200 literal words in one
-burst.
+use. `client_sdk.py` and `client.py` both do this by always writing all 200
+literal words in one burst.
 
 Solve sequence (what `client.py` does):
 
@@ -93,8 +94,8 @@ Solve sequence (what `client.py` does):
   LAN. It encodes CNF formulas into register-level Wishbone transactions
   over the generic bridge wire protocol (codec included, so the file is
   self-contained), runs the solver, and decodes the results
-- `tests/sim/`: Amaranth clock-cycle simulations of `SATSlave` (no
-  hardware)
+- `tests/sim/`: Amaranth clock-cycle simulations of `SATSlave`, and of
+  `client_sdk.py` driving it (no hardware)
 - `tests/unit/`: Python unit tests for the design constants and Wishbone
   address map (`test_soc_parameters.py`), and C tests of the bridge
   firmware's request framing (`test_network_stack.c`, functions copied

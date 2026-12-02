@@ -19,6 +19,11 @@ Register map (32-bit word offsets; byte offset = 4 * word offset):
               bits[3:0] = variable (0-based), bit4 = negated, bit5 = used
 
 Writing 0 to a literal register clears its `used` bit, erasing the slot.
+Literal registers keep their value between solves.
+
+Size limit: MAX_VARS (10) variables as built. Both n_vars and the literal
+variable index are 4-bit register fields, so MAX_VARS can go up to 15 without
+changing the register encoding, not 16 (n_vars cannot hold 16).
 """
 
 from amaranth import Cat, Elaboratable, Module, Mux, Signal

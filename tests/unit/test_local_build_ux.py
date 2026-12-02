@@ -10,9 +10,9 @@ import io
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
+from fake_containers import Containers
 
 from manhattan_reasoning_gym import (
     _app,
@@ -241,12 +241,16 @@ def test_synth_and_bitstream_builds_run_the_same_platform(monkeypatch, tmp_path)
     design.write_text("# design\n")
     runs = []
 
-    def run(cmd, capture_output=True, text=True):
+    def start(c):
+        (c.output / "design.bit").write_bytes(b"bit")
+        return 0, "", ""
+
+    containers = Containers(start)
+
+    def run(cmd, capture_output=True, text=False, **kw):
         runs.append(cmd)
-        if cmd[:2] == ["docker", "run"] and "/bin/sh" in cmd:
-            out = next(p.split(":")[0] for p in cmd if p.endswith(":/output"))
-            (Path(out) / "design.bit").write_bytes(b"bit")
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if (answer := containers.handle(cmd, text=text, **kw)) is not None:
+            return answer
         if cmd[:2] == ["docker", "run"]:
             return subprocess.CompletedProcess(
                 cmd, 0, json.dumps({"mode": "pnr", "ok": True, "scope": "soc"}), ""
@@ -266,7 +270,9 @@ def test_synth_and_bitstream_builds_run_the_same_platform(monkeypatch, tmp_path)
     monkeypatch.setattr(_local_bitstream.subprocess, "run", run)
     rep = _local_build.pnr(design)
     _local_bitstream.build_bitstream(design, out_dir=tmp_path / "o", image="sha:x")
-    docker_runs = [c for c in runs if c[:2] == ["docker", "run"]]
+    docker_runs = [
+        c for c in runs if c[:2] in (["docker", "run"], ["docker", "create"])
+    ]
     platforms = [c[c.index("--platform") + 1] for c in docker_runs]
     assert platforms == ["linux/arm64", "linux/arm64"]
     assert prepared == ["linux/arm64"]
@@ -491,18 +497,22 @@ def test_the_bitstream_summary_names_the_part():
 def _timeout_docker(monkeypatch, tmp_path, *, fail=False):
     runs = []
 
-    def run(cmd, capture_output=True, text=True):
+    def start(c):
+        if fail:
+            return (
+                1, "",
+                "Build failed at build_gateware: build_gateware timed out "
+                "after 1800 seconds.",
+            )
+        (c.output / "design.bit").write_bytes(b"bit")
+        return 0, "", ""
+
+    containers = Containers(start)
+
+    def run(cmd, capture_output=True, text=False, **kw):
         runs.append(cmd)
-        if cmd[:2] == ["docker", "run"]:
-            if fail:
-                return subprocess.CompletedProcess(
-                    cmd, 1, "",
-                    "Build failed at build_gateware: build_gateware timed out "
-                    "after 1800 seconds.",
-                )
-            out = next(p.split(":")[0] for p in cmd if p.endswith(":/output"))
-            (Path(out) / "design.bit").write_bytes(b"bit")
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if (answer := containers.handle(cmd, text=text, **kw)) is not None:
+            return answer
         return subprocess.CompletedProcess(cmd, 1, "", "")
 
     monkeypatch.setattr(_local_bitstream.shutil, "which", lambda _: "/usr/bin/docker")
@@ -513,8 +523,8 @@ def _timeout_docker(monkeypatch, tmp_path, *, fail=False):
 
 
 def _env(runs):
-    """``-e`` values of the last ``docker run``."""
-    cmd = [c for c in runs if c[:2] == ["docker", "run"]][-1]
+    """``-e`` values of the last ``docker create``."""
+    cmd = [c for c in runs if c[:2] == ["docker", "create"]][-1]
     return [cmd[i + 1] for i, part in enumerate(cmd) if part == "-e"]
 
 

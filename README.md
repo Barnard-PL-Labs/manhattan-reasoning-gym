@@ -351,9 +351,11 @@ identity ROM):
 
 1. Builds the design in Docker (`--network=none`) **before** asking the server
    for anything, so no reservation can expire however long the build takes.
-   The container sees only the selected sources: the single design file
-   (mounted read-only) or the multi-file source bundle, never the rest of the
-   design's folder.
+   The container sees only the selected sources: the single design file or
+   the multi-file source bundle, copied into it, never the rest of the
+   design's folder. No folder on your machine is mounted into the container:
+   the results are copied out of it when the build ends, and the container
+   (named `mrg-local-build-...`) is removed, also after a failure or Ctrl-C.
    Every build is the same for every board: the board's network identity is a
    fixed placeholder that the board host replaces when it flashes the board.
    Output goes to `./build/<app name>/` in the current directory, holding

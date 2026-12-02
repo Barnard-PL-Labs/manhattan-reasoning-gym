@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.3 (2026-12-02)
+
+Examples only; the package code is unchanged.
+
+### Fixed
+- `examples/sat_solver/client_sdk.py` writes the whole literal block on every
+  solve, so a formula never inherits literals from the previous one (the
+  UNSAT demo was only right by luck); a simulation test covers it. The README
+  and `design.py` state the real variable limit (10 as built, 15 at most
+  without widening the register fields) and the correct expected output.
+- `examples/ffn_accel/synth.py` takes `--out-dir` and otherwise uses a fresh
+  temporary directory, instead of a hardcoded path.
+
 ## 0.6.2 (2026-12-02)
 
 ### Added

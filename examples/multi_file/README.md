@@ -1,27 +1,104 @@
-# Multi-file Verilog example
+# Multi-file
 
-`design.v` instantiates the module in `rtl/constant_value.v`, which includes
-`include/values.vh`. The SDK discovers these dependencies from the top-level
-file; the client does not list them separately.
+A Verilog design split across three files, to show that `mrg run` finds a
+design's local dependencies automatically. The top module instantiates a
+module from another file, which pulls a constant from an included header.
+Nothing in the client lists those files.
 
-After the corresponding server and firmware updates are deployed:
+Source: [`examples/multi_file/`](https://github.com/ManhattanReasoning/manhattan-reasoning-sdk/tree/main/examples/multi_file)
+in the `manhattan-reasoning-sdk` repo.
 
-```sh
+## Run it
+
+From the root of the SDK repo, after `mrg login`:
+
+```bash
 mrg run examples/multi_file/client.py
 ```
 
-The client reads back `0x12345678`. This command builds and programs a real FPGA.
-The build runs locally in Docker from the same source bundle the cloud would
-get (`project.zip` in `build/multi_file/`); without Docker it stops and says
-how to fix that (`--cloud` builds in the cloud instead).
-Discovery starts in the folder containing `design.v`, even when the client is
-launched from another working directory.
+```text
+Multi-file design returned the expected value
+```
 
-For Python/Amaranth projects, local imports are discovered recursively too,
-including package `__init__.py` files. Discovery does not execute those files.
-No additional third-party dependencies are installed.
+This builds and programs a real FPGA. The build runs on your machine in
+Docker, from the same source bundle the cloud would get (`project.zip` in
+`build/multi_file/` under the directory you ran from). Without Docker it
+stops and says how to fix that; `--cloud` builds in the cloud instead.
 
-Use `include_dir="support"` on `App` (or `--include-dir support` on `mrg run`)
-to send all supported source files in a directory instead. That path is relative
-to the design's folder. `sources=[...]` remains an explicit override for projects
-that need an exact list. See the main README for discovery limits and layouts.
+## The files
+
+```text
+examples/multi_file/
+├── client.py              # the App: design="design.v", nothing else
+├── design.v               # top module: instantiates constant_value
+├── rtl/constant_value.v   # `include "values.vh"
+└── include/values.vh      # `define EXAMPLE_VALUE 32'h12345678
+```
+
+`design.v` meets the [Wishbone contract](https://docs.manhattanreasoning.com/guides/sdk/#app)
+and drives its read data from the `constant_value` module:
+
+```verilog
+module example_top (
+    input clk, rst,
+    input wb_cyc, wb_stb, wb_we,
+    input [8:0] wb_adr,
+    input [31:0] wb_dat_w,
+    input [3:0] wb_sel,
+    output [31:0] wb_dat_r,
+    output wb_ack
+);
+    constant_value value_source(.value(wb_dat_r));
+    assign wb_ack = wb_cyc & wb_stb;
+endmodule
+```
+
+`rtl/constant_value.v` includes the header for its value:
+
+```verilog
+`include "values.vh"
+module constant_value(output [31:0] value);
+    assign value = `EXAMPLE_VALUE;
+endmodule
+```
+
+The client only names the top-level file:
+
+```python
+app = mrg.App(
+    "multi_file",
+    design=str(Path(__file__).with_name("design.v")),
+)
+
+
+@app.local_entrypoint()
+def main():
+    with app:
+        assert app.read(0) == 0x12345678
+        print("Multi-file design returned the expected value")
+```
+
+From `design.v`, the SDK finds `rtl/constant_value.v` (a module instance)
+and, from that, `include/values.vh` (a literal `` `include ``). It packs all
+three into one source bundle, which the local build builds (and a `--cloud`
+run uploads). Discovery starts in the folder containing `design.v`, so it
+works whichever directory you run `mrg run` from.
+
+Python/Amaranth designs work the same way: local imports are discovered
+recursively, including package `__init__.py` files. Discovery reads the
+source text without running it, and installs no third-party dependencies.
+
+## When discovery isn't enough
+
+Discovery reads static imports, module instances and literal includes. For
+anything it can't follow, send the files yourself:
+
+```python
+mrg.App("multi_file", design="design.v", include_dir="support")       # a whole directory
+mrg.App("multi_file", design="design.v", sources=["rtl/child.v"])     # an exact list
+```
+
+Both paths are relative to the design's folder. The CLI equivalents are
+`--include-dir` and `--source` on `mrg run`. See
+[Multi-file designs](https://docs.manhattanreasoning.com/guides/sdk/#multi-file-designs)
+for the rules and limits.

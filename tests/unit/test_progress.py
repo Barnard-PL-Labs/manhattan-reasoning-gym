@@ -29,6 +29,20 @@ def test_the_progress_line_never_names_a_board():
     b.finish(3)
     assert "fpga" not in s.getvalue().lower() and "3" not in s.getvalue()
 
+def test_an_uploaded_local_build_only_flashes():
+    s = io.StringIO()
+    b = _progress.BuildProgress("demo", stream=s, flash_only=True)
+    b.color = False
+    b.update("running")
+    out = s.getvalue()
+    assert "[mrg] flashing..." in out and "building" not in out
+
+def test_finish_shows_the_short_session_id():
+    b, s = _bar(False)
+    b.finish(session="0123456789abcdef0123456789abcdef")
+    out = s.getvalue()
+    assert "session 01234567" in out and "89abcdef" not in out
+
 def test_unknown_status_passes_through():
     b, s = _bar(False)
     b.update("weird")

@@ -125,6 +125,10 @@ def _peripheral_kwargs(names: list[str] | None) -> dict:
     return {"peripherals": list(names)} if names else {}
 
 
+class UnknownPeripheral(ValueError):
+    """``peripherals=`` names a peripheral no board has."""
+
+
 def _warn_fpga_id() -> None:
     warnings.warn(
         "fpga_id is no longer used: the server picks the board, and you reach "
@@ -168,10 +172,12 @@ class App:
     waits for one, like any build waits for a free board. Your design reaches
     the pins through the user GPIO ports (see ``examples/mpu6050``).
 
-    The bitstream is built on this machine when Docker is usable, else in
-    the cloud (one printed line says why).
-    ``local=True`` always builds here (or fails), ``local=False`` always in
-    the cloud; ``$MRG_BUILD`` (``local``/``cloud``/``auto``) sets the default.
+    The bitstream is built on this machine, in Docker, by default. Without
+    a usable Docker, ``_program()`` stops with ``LocalBuildUnavailable``,
+    which says how to fix that; the cloud builds only when asked for:
+    ``local=False`` (or ``mrg run --cloud``, ``$MRG_BUILD=cloud``).
+    ``local=True`` always builds here (or fails with the underlying error);
+    ``$MRG_BUILD`` (``local``/``cloud``/``auto``) sets the default.
 
     ``read()``/``write()`` go over one WebSocket, opened on the first call and
     kept open for the whole session (the server closes it when the session
@@ -416,7 +422,7 @@ class App:
         names = {p["name"] for p in catalog["peripherals"]}
         unknown = [n for n in self.peripherals if n not in names]
         if unknown:
-            raise ValueError(
+            raise UnknownPeripheral(
                 f"no board has {', '.join(unknown)}. Peripherals you can ask "
                 f"for: {', '.join(sorted(names)) or 'none'} ('mrg peripherals')"
             )
@@ -593,7 +599,7 @@ class App:
         except BaseException:
             _cancel_quietly(job_id, self.api_key, self.api_url)
             raise
-        self._wait_for_board(job_id)
+        self._wait_for_board(job_id, flash_only=True)
 
     def _program_local_slot_first(self, image: str) -> None:
         res = _client.reserve_local_build(
@@ -635,7 +641,7 @@ class App:
         except BaseException:
             _cancel_quietly(job_id, self.api_key, self.api_url)
             raise
-        self._wait_for_board(job_id)
+        self._wait_for_board(job_id, flash_only=True)
 
     def _upload(self, job_id: str, built) -> None:
         """Upload a local build, with what the dashboard shows for it: the
@@ -652,15 +658,18 @@ class App:
             sources=built.sources,
         )
 
-    def _wait_for_board(self, job_id: str) -> None:
+    def _wait_for_board(self, job_id: str, *, flash_only: bool = False) -> None:
         """Block until ``job_id`` is flashed onto a board; keep its session.
 
         A ``job_id`` from ``_client.submit`` carries the submit response's
         ``poll_deadline_s``: how long the server says to wait, used unless
-        ``poll_timeout`` (or ``$MRG_POLL_TIMEOUT``) is set.
+        ``poll_timeout`` (or ``$MRG_POLL_TIMEOUT``) is set. ``flash_only``:
+        the bitstream was built here and uploaded, so the job only flashes.
         """
         server_deadline_s = getattr(job_id, "poll_deadline_s", None)
-        bar = _progress.BuildProgress(self.name)
+        # The short id `mrg jobs` shows; `mrg job`/`logs`/`cancel` take it.
+        print(f"[{self.name}] job {str(job_id)[:8]}", flush=True)
+        bar = _progress.BuildProgress(self.name, flash_only=flash_only)
         try:
             job = _client.poll_job(
                 job_id,
@@ -703,7 +712,7 @@ class App:
                 "or build image); words 10-11 go to the design.",
                 flush=True,
             )
-        bar.finish()
+        bar.finish(session=session_id)
         self._programmed = True
 
     def reclock(self, sys_clk_freq: float) -> int:
@@ -883,10 +892,15 @@ _RESERVE_RETRY_EVERY = 15.0
 #: Reservation refusals that clear by themselves: the slot pool is full, or
 #: this account's other build (e.g. a second ``mrg run --local`` started
 #: alongside this one -- builds no longer hold anything on the server, so two
-#: can now run at once) has not finished flashing yet.
+#: can now run at once) has not finished flashing yet. Servers that run any
+#: number of flash-identity local builds at once never send the second; older
+#: ones do. Either way the bitstream is already built: only flashing waits.
 _RESERVE_RETRY_CODES = {
-    "no_build_capacity": "no build capacity on the server yet",
-    "build_in_flight": "another build of yours is still in flight",
+    "no_build_capacity": "the server has no room for another build yet",
+    "build_in_flight": (
+        "the server flashes one local build of yours at a time and another "
+        "is still in flight"
+    ),
 }
 
 
@@ -919,7 +933,8 @@ def _reserve_after_build(
                     f"{exc.message}. The bitstream was built and kept at {bitstream}",
                 ) from exc
         print(
-            f"[{name}] {reason}; retrying in {_RESERVE_RETRY_EVERY:.0f}s",
+            f"[{name}] bitstream built; waiting to flash it: {reason} "
+            f"(retrying in {_RESERVE_RETRY_EVERY:.0f}s)",
             flush=True,
         )
         time.sleep(_RESERVE_RETRY_EVERY)

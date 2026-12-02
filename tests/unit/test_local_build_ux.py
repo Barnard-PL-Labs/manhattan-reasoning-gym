@@ -395,7 +395,7 @@ def test_a_local_build_writes_there_and_prints_the_paths(
         lambda *a, **k: {"job_id": "job-1", "slot_id": None},
     )
     monkeypatch.setattr(_app._client, "upload_bitstream", lambda *a, **k: None)
-    monkeypatch.setattr(app, "_wait_for_board", lambda job_id: None)
+    monkeypatch.setattr(app, "_wait_for_board", lambda job_id, **kw: None)
 
     app._program()
 

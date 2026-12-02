@@ -59,8 +59,9 @@ def test_requested_precedence(monkeypatch, arg, env, expect):
 
 def test_bad_mrg_build_is_an_error(monkeypatch):
     monkeypatch.setenv("MRG_BUILD", "both")
-    with pytest.raises(ValueError, match="local, cloud or auto"):
+    with pytest.raises(_build_choice.BuildModeError, match="local, cloud or auto"):
         _build_choice.requested(None)
+    assert issubclass(_build_choice.BuildModeError, ValueError)
 
 
 def test_explicit_cloud_never_asks_docker(design):
@@ -103,12 +104,16 @@ def test_auto_builds_locally_when_docker_is_usable(design):
     ("reason", "hint"),
     [
         ("Docker not found", "install Docker (https://docs.docker.com/get-docker/)"),
-        ("Docker isn't running", "start Docker and run this again"),
+        ("Docker isn't running", "start Docker (macOS: open -a Docker) and run "
+                                 "this again"),
         ("no permission to use Docker", "start Docker and run this again"),
     ],
 )
-def test_auto_without_docker_fails_and_says_how_to_fix(design, reason, hint):
+def test_auto_without_docker_fails_and_says_how_to_fix(
+    monkeypatch, design, reason, hint
+):
     """No silent cloud build: the cloud builds only when asked for."""
+    monkeypatch.setattr(_build_choice.sys, "platform", "darwin")
     probe = _build_choice.DockerProbe(False, reason)
     with pytest.raises(_build_choice.LocalBuildUnavailable) as err:
         _choose(None, design, probe=lambda: probe)
@@ -116,6 +121,35 @@ def test_auto_without_docker_fails_and_says_how_to_fix(design, reason, hint):
     head = f"{reason}. mrg run builds on this machine by default: {hint}"
     assert msg.startswith(head)
     assert "--cloud" in msg and "MRG_BUILD=cloud" in msg and "local=False" in msg
+    assert "ask" not in msg
+
+
+@pytest.mark.parametrize(
+    ("platform", "how"),
+    [("darwin", "(macOS: open -a Docker)"),
+     ("linux", "(Linux: sudo systemctl start docker)"),
+     ("win32", "start Docker and run")],
+)
+def test_not_running_says_how_to_start_docker(monkeypatch, platform, how):
+    monkeypatch.setattr(_build_choice.sys, "platform", platform)
+    probe = _build_choice.DockerProbe(False, "Docker isn't running")
+    with pytest.raises(_build_choice.LocalBuildUnavailable, match=r"start Docker"
+                       ) as err:
+        _choose(None, probe=lambda: probe)
+    assert how in str(err.value)
+
+
+def test_python_error_leads_with_local_false_cli_with_cloud_flag():
+    exc = _build_choice.unavailable("Docker not found.")
+    python, cli = str(exc), exc.cli_message()
+    assert python.startswith("Docker not found. Please fix this")
+    assert cli.startswith("Docker not found. Please fix this")
+    assert python.index("local=False") < python.index("--cloud")
+    assert cli.index("--cloud") < cli.index("local=False")
+    assert "MRG_BUILD=cloud" in python and "MRG_BUILD=cloud" in cli
+    for msg in (python, cli):
+        assert "Please fix this rather than switching to the cloud" in msg
+        assert "Only if Docker can't be used on this machine" in msg
 
 
 @pytest.mark.parametrize(("mb", "warns"), [(2048, True), (3500, True),
@@ -166,9 +200,50 @@ def test_probe_ok_reads_memory_in_one_cheap_call(monkeypatch):
 
 
 def test_probe_daemon_down(monkeypatch):
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
     _fake_run(monkeypatch, rc=1, err="Cannot connect to the Docker daemon at "
               "unix:///var/run/docker.sock. Is the docker daemon running?")
-    assert _build_choice.probe_docker().reason == "Docker isn't running"
+    probe = _build_choice.probe_docker()
+    assert probe.reason == "Docker isn't running" and probe.hint is None
+
+
+def test_probe_daemon_at_docker_host_unreachable(monkeypatch):
+    monkeypatch.setenv("DOCKER_HOST", "tcp://10.0.0.9:2375")
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    _fake_run(monkeypatch, rc=1, err="Cannot connect to the Docker daemon at "
+              "tcp://10.0.0.9:2375. Is the docker daemon running?")
+    probe = _build_choice.probe_docker()
+    assert probe.reason == (
+        "can't reach the Docker daemon at tcp://10.0.0.9:2375 (from $DOCKER_HOST)"
+    )
+    with pytest.raises(_build_choice.LocalBuildUnavailable) as err:
+        _choose(None, probe=lambda: probe)
+    assert "correct $DOCKER_HOST" in str(err.value)
+    assert "open -a Docker" not in str(err.value)
+
+
+def test_probe_daemon_of_docker_context_unreachable(monkeypatch):
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setenv("DOCKER_CONTEXT", "remote")
+    _fake_run(monkeypatch, rc=1, err="Cannot connect to the Docker daemon at "
+              "ssh://box. Is the docker daemon running?")
+    probe = _build_choice.probe_docker()
+    assert probe.reason == (
+        "can't reach the Docker daemon at ssh://box (Docker context 'remote', "
+        "from $DOCKER_CONTEXT)"
+    )
+    assert "$DOCKER_CONTEXT" in probe.hint
+
+
+def test_probe_missing_docker_context(monkeypatch):
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setenv("DOCKER_CONTEXT", "gone")
+    _fake_run(monkeypatch, rc=1, err='context "gone": context not found: open '
+              "/home/u/.docker/contexts/meta/x/meta.json: no such file")
+    probe = _build_choice.probe_docker()
+    assert probe.reason == "the Docker context 'gone' doesn't exist"
+    assert "docker context ls" in probe.hint
 
 
 def test_probe_permission_denied(monkeypatch):

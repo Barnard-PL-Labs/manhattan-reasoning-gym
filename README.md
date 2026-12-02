@@ -16,8 +16,9 @@ program **real cloud FPGAs** — all from one package.
 
 > Cloud FPGA access requires an **allowlisted API key** (`mrg login`). Local
 > synth/PnR and sandboxing need only **Docker** — no toolchain to install.
-> With Docker running, `mrg run` also builds the bitstream on your machine;
-> without it, it builds in the cloud.
+> `mrg run` also builds the bitstream on your machine with Docker; without
+> Docker it stops and says how to fix that, and builds in the cloud only when
+> asked (`--cloud`).
 
 ## Install
 
@@ -56,7 +57,7 @@ export MRG_API_KEY=...        # or: mrg login --github-token <no-scope PAT>
 mrg synth examples/design.py  # JSON report on stdout, ~seconds
 mrg pnr   examples/design.py  # JSON report (fmax_mhz, timing_met), ~tens of seconds
 mrg run   examples/app.py     # programs a real FPGA, ~2-3 min first time
-                              # (builds locally if Docker runs, else in the cloud)
+                              # (builds locally in Docker; --cloud to build in the cloud)
 mrg reset                     # free the board when done (async, ~1 min)
 ```
 
@@ -389,11 +390,15 @@ In Python, `mrg.cloud.App(...)` builds the same way (auto by default);
   records the digest used.
   An image without a variant for your build platform is handled as described
   under [Build platform](#build-platform-native-by-default).
-- One local build in flight per user: the server answers a second job
-  request with `402 build_in_flight`. With a flash-time-identity image two
-  `mrg run --local` can build at once; the second waits (up to 10 minutes)
-  for the first to finish flashing before it creates its job. If it gives up,
-  the error says where the built bitstream is.
+- Several local builds at once: with a flash-time-identity image any number
+  of `mrg run --local` can build at once, and a server that runs
+  flash-identity local builds side by side flashes them all (only the
+  account's board limit applies). An older server allows one local build in
+  flight per user and answers a second job request with
+  `402 build_in_flight`: the second, already built, waits (up to 10 minutes)
+  for the first to finish flashing before it creates its job, printing
+  `bitstream built; waiting to flash it: ...`. If it gives up, the error says
+  where the built bitstream is.
 - Local builds have no time limit by default. The cloud allows 30 minutes for
   each of the three stages before the gateware stage and 90 minutes for the
   gateware stage (yosys + nextpnr). To limit the gateware stage locally, use
@@ -464,6 +469,7 @@ the variable.
 ## CLI reference
 
 ```
+mrg --version                               # the installed SDK version
 mrg login | logout
 mrg synth <design.py> [--platform P]        # local synthesis report
 mrg pnr   <design.py> [--sys-clk-mhz N] [--timing-target-mhz N] [--target-mhz N]
@@ -472,12 +478,12 @@ mrg pnr   <design.py> [--sys-clk-mhz N] [--timing-target-mhz N] [--target-mhz N]
 mrg run   <file.py> [--no-program] [--session ID]  # reconnect to your session, no rebuild
 mrg run   <file.py> [--local | --cloud] [--build-dir DIR] [--build-timeout SECONDS]
                     [--platform linux/amd64|linux/arm64]
-                                            # build here if Docker runs, else in the cloud;
-                                            # --local / --cloud force one
+                                            # build here (needs Docker; without it, stops
+                                            # and says how to fix it); --cloud builds in the cloud
 mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter
 mrg run   <file.py> --peripheral NAME       # a board with this peripheral (repeatable)
 mrg peripherals [--json]                    # peripherals you can ask for, with pins
-mrg status [SESSION] [--json]
+mrg status [SESSION | --session ID] [--json]
 mrg jobs [--status queued|running|complete|failed|cancelled]
          [--type build|run|reset|all] [-n N | --all] [--json]
                                             # default: your 10 most recent builds

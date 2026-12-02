@@ -48,6 +48,16 @@ digest, platform, settings, build script) as a key in ``build-cache.json``;
 ``find_reusable`` (or ``build_bitstream(reuse=True)``) returns that build
 again instead of rebuilding when the key matches.
 
+Two runs can build the same app at once (two ``mrg run`` side by side), and
+builds aren't bit-for-bit reproducible, so neither ever writes straight into
+``out_dir``: each builds in its own staging folder there
+(``.staging-<random>``, ``_staging``) and then publishes the finished set of
+files into ``out_dir`` in one step under a lock (``_publish``): the cache
+record is removed first and written last, so a reader (``_reusable``, under
+the same lock) sees one build's complete set or a miss, never a mix. Each run
+keeps its own bitstream's bytes (``LocalBitstream.data``) and uploads those,
+not whatever ``out_dir/design.bit`` holds by then.
+
 Every build targets the boards' part, ``LFE5UM5G-85F-8BG381`` (ECP5-5G, speed
 grade 8; see ``_report.FPGA_PART``), and the build summary says so. The caller
 picks ``out_dir``; ``App`` uses ``./build/<app name>/`` by default.
@@ -55,6 +65,8 @@ picks ``out_dir``; ``App`` uses ``./build/<app name>/`` by default.
 
 from __future__ import annotations
 
+import contextlib
+import fnmatch
 import hashlib
 import io
 import ipaddress
@@ -64,6 +76,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -71,7 +84,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
-from . import _docker
+from . import _docker, _progress
 from ._local_build import SandboxUnavailableError
 from ._report import FPGA_PART_DESCRIPTION
 
@@ -247,6 +260,18 @@ class LocalBitstream:
     #: True when this is a previous build of the same inputs, found in
     #: ``out_dir`` (``find_reusable``) instead of built now.
     reused: bool = False
+    #: The bitstream's bytes, the ones ``manifest["bitstream_sha256"]``
+    #: describes: what this run uploads. ``path`` is where they were
+    #: published, which another run building the same app may have replaced
+    #: since (with an equivalent build). None: read ``path``.
+    data: bytes | None = None
+    #: This run's build log (plus a slot patch's output), uploaded with the
+    #: bitstream. None: read ``build.log`` beside ``path``.
+    log: str | None = None
+
+    def bitstream_bytes(self) -> bytes:
+        """``data``, or ``path``'s contents for a bitstream made without it."""
+        return self.data if self.data is not None else self.path.read_bytes()
 
 
 def _utc_now() -> str:
@@ -605,7 +630,11 @@ def _run_container(
                 proc.returncode = 1
         return proc
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True)
+        # Not cut short by a second Ctrl-C: no container is ever left behind.
+        with _progress.sigint_shielded():
+            subprocess.run(
+                ["docker", "rm", "-f", name], capture_output=True, text=True
+            )
 
 
 def patch_identity(
@@ -622,57 +651,169 @@ def patch_identity(
 
     For a server that still reserves a build slot: the same swap its board
     host makes once identity is assigned at flash time. Leaves the pristine
-    ``design.bit`` (and its ``manifest.json``) in place and writes
-    ``design.slot<N>.bit`` and ``manifest.slot<N>.json`` beside them;
-    returns that bitstream with the slot's manifest. Refuses (``IdentityPatchError``)
-    unless the placeholder is in the bitstream exactly once.
+    ``design.bit`` (and its ``manifest.json``) in place and publishes
+    ``design.slot<N>.bit`` and ``manifest.slot<N>.json`` beside them (made
+    in a staging folder, like a build); returns that bitstream, its bytes
+    and the slot's manifest, with the patch's output added to the log.
+    Refuses (``IdentityPatchError``) unless the placeholder is in the
+    bitstream exactly once.
     """
     out_dir = built.path.parent
+    data = built.bitstream_bytes()
     placeholder_text = _hex_lines(placeholder)
-    (out_dir / "identity_placeholder.hex").write_text(placeholder_text)
     ident = identity_words(slot_id, ip, mac, placeholder)
     ident_name = f"identity_{slot_id}.hex"
     ident_text = _hex_lines(ident)
-    (out_dir / ident_name).write_text(ident_text)
-    patched = out_dir / f"design.slot{slot_id}.bit"
-    proc = _run_container(
-        "patch",
-        [
-            "--platform", _docker.build_platform(platform), "--network=none",
-            "--entrypoint", "/bin/bash",
-        ],
-        image,
-        [
-            "-c", _PATCH_SCRIPT, "patch",
-            built.path.name, "identity_placeholder.hex", ident_name, patched.name,
-        ],
-        inputs={
-            f"{OUTPUT_DIR}/{built.path.name}": built.path.read_bytes(),
-            f"{OUTPUT_DIR}/identity_placeholder.hex": placeholder_text.encode(),
-            f"{OUTPUT_DIR}/{ident_name}": ident_text.encode(),
-        },
-        outputs=(patched.name,),
-        out_dir=out_dir,
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    with open(out_dir / "build.log", "a") as log:
-        log.write(proc.stdout + proc.stderr)
-    if proc.returncode != 0 or not patched.exists():
-        raise IdentityPatchError(
-            f"could not write build slot {slot_id}'s identity into the bitstream "
-            f"(rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-500:]}"
+    patched_name = f"design.slot{slot_id}.bit"
+    manifest_name = f"manifest.slot{slot_id}.json"
+    with _staging(out_dir) as stage:
+        (stage / "identity_placeholder.hex").write_text(placeholder_text)
+        (stage / ident_name).write_text(ident_text)
+        proc = _run_container(
+            "patch",
+            [
+                "--platform", _docker.build_platform(platform), "--network=none",
+                "--entrypoint", "/bin/bash",
+            ],
+            image,
+            [
+                "-c", _PATCH_SCRIPT, "patch",
+                built.path.name, "identity_placeholder.hex", ident_name,
+                patched_name,
+            ],
+            inputs={
+                f"{OUTPUT_DIR}/{built.path.name}": data,
+                f"{OUTPUT_DIR}/identity_placeholder.hex": placeholder_text.encode(),
+                f"{OUTPUT_DIR}/{ident_name}": ident_text.encode(),
+            },
+            outputs=(patched_name,),
+            out_dir=stage,
         )
-    manifest = dict(built.manifest)
-    manifest["slot_id"] = slot_id
-    manifest["bitstream_sha256"] = hashlib.sha256(patched.read_bytes()).hexdigest()
-    # manifest.json keeps describing the pristine design.bit next to it.
-    (out_dir / f"manifest.slot{slot_id}.json").write_text(
-        _manifest_text(manifest, built.sources)
-    )
+        patched = stage / patched_name
+        if proc.returncode != 0 or not patched.exists():
+            raise IdentityPatchError(
+                f"could not write build slot {slot_id}'s identity into the "
+                f"bitstream (rc={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()[-500:]}"
+            )
+        patched_data = patched.read_bytes()
+        manifest = dict(built.manifest)
+        manifest["slot_id"] = slot_id
+        manifest["bitstream_sha256"] = _sha256(patched_data)
+        # manifest.json keeps describing the pristine design.bit next to it.
+        (stage / manifest_name).write_text(_manifest_text(manifest, built.sources))
+        _publish(out_dir, stage, replace_build=False)
+    log = built.log
+    if log is None:
+        try:
+            log = (out_dir / "build.log").read_text(errors="replace")
+        except OSError:
+            log = ""
     return LocalBitstream(
-        path=patched, manifest=manifest, summary=built.summary,
-        sources=built.sources, started_at=built.started_at,
+        path=out_dir / patched_name, manifest=manifest, summary=built.summary,
+        sources=built.sources, started_at=built.started_at, reused=built.reused,
+        data=patched_data, log=log + proc.stdout + proc.stderr,
     )
+
+
+# -- staging and publishing -------------------------------------------------------
+
+#: A build's (or slot patch's) private folder inside ``out_dir`` while it
+#: runs: ``.staging-<random>``. Same filesystem, so publishing is a rename.
+STAGING_PREFIX = ".staging-"
+#: A staging folder no live run holds (see ``_staging``) and older than this
+#: is left over from a run that was killed: the next build removes it.
+STALE_STAGING_SECONDS = 24 * 3600
+#: The lock ``_publish`` and ``_reusable`` take in ``out_dir`` (and a staging
+#: folder's own, held while its run is alive).
+LOCK_NAME = ".lock"
+
+
+@contextlib.contextmanager
+def _locked(path: Path, *, blocking: bool = True):
+    """Hold an exclusive ``flock`` on ``path`` (created if missing). Yields
+    True; with ``blocking=False``, yields False at once if another process
+    holds it. Where ``fcntl`` doesn't exist (Windows), yields True unlocked:
+    the bitstream checks (sha256 against record and manifest) still keep a
+    reader from taking a mixed set."""
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - Windows
+        yield True
+        return
+    with open(path, "a") as f:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(f, flags)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _remove_stale_staging(out_dir: Path) -> None:
+    """Remove staging folders left by runs that were killed (no live run
+    holds their lock) more than ``STALE_STAGING_SECONDS`` ago."""
+    now = time.time()
+    for path in out_dir.glob(STAGING_PREFIX + "*"):
+        try:
+            if not path.is_dir() or now - path.stat().st_mtime < STALE_STAGING_SECONDS:
+                continue
+            with _locked(path / LOCK_NAME, blocking=False) as free:
+                if not free:
+                    continue
+        except OSError:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _staging(out_dir: Path):
+    """A new private folder in ``out_dir`` for one build's files, removed
+    when done (also on failure or Ctrl-C). Its lock is held meanwhile, so
+    ``_remove_stale_staging`` never takes a live run's folder, however long
+    the build runs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _remove_stale_staging(out_dir)
+    stage = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=out_dir))
+    try:
+        with _locked(stage / LOCK_NAME):
+            yield stage
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _is_output(name: str) -> bool:
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in _OUTPUT_GLOBS)
+
+
+def _publish(
+    out_dir: Path, stage: Path, *, record: dict | None = None,
+    replace_build: bool = True,
+) -> None:
+    """Move the build outputs in ``stage`` into ``out_dir``, under its lock.
+
+    ``replace_build``: first delete the previous build's files from
+    ``out_dir`` (``clear_outputs``, the cache record first), so the folder
+    holds this build's files and nothing of another's; a slot patch only adds
+    its own files. ``record`` (the cache record) is written last: until then
+    the folder offers nothing to reuse. Each file is an ``os.replace``, so a
+    reader never sees half a file.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with _locked(out_dir / LOCK_NAME):
+        if replace_build:
+            clear_outputs(out_dir)
+        for path in sorted(stage.iterdir()):
+            if path.is_file() and path.name != CACHE_NAME and _is_output(path.name):
+                os.replace(path, out_dir / path.name)
+        if record is not None:
+            tmp = stage / CACHE_NAME
+            tmp.write_text(json.dumps(record, indent=2) + "\n")
+            os.replace(tmp, out_dir / CACHE_NAME)
 
 
 # -- build -----------------------------------------------------------------------
@@ -701,6 +842,12 @@ def build_bitstream(
 ) -> LocalBitstream:
     """Build ``design`` into ``out_dir``.
 
+    The build runs in a private staging folder in ``out_dir`` and its files
+    replace the previous build's there only once it is done (``_publish``),
+    so a concurrent run of the same app never sees, reuses or uploads a mix
+    of two builds, and an interrupted build leaves ``out_dir`` as it was.
+    The result's ``data`` holds this build's bitstream bytes: upload those.
+
     ``reuse=True``: if ``out_dir`` holds a finished build of exactly these
     inputs (``find_reusable``), return it (``reused`` set) without running
     the build. Every successful build records its inputs for that, whatever
@@ -715,7 +862,7 @@ def build_bitstream(
     The container sees only what the build needs, copied in: the bundle (in
     ``/output``), or for a single file just that file. Nothing else in the
     design's folder is visible to it, and no host folder is mounted: the
-    results are copied out of the container into ``out_dir`` when it ends
+    results are copied out of the container when it ends
     (``_run_container``). ``manifest.json``
     lists those files with their sha256 under ``sources``.
 
@@ -763,10 +910,6 @@ def build_bitstream(
     ))
     if reuse and (previous := _reusable(out_dir, key, platform)) is not None:
         return previous
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # Removes the previous build's cache record first: an interrupted or
-    # failed build below leaves nothing that could be reused.
-    clear_outputs(out_dir)
     if build_timeout is not None and build_timeout < 0:
         raise ValueError(f"build_timeout must not be negative, got {build_timeout}")
     timeout = min(int(build_timeout or NO_BUILD_TIMEOUT), NO_BUILD_TIMEOUT)
@@ -774,7 +917,6 @@ def build_bitstream(
         raise ValueError(f"max_memory_mb must be positive, got {max_memory_mb}")
     memory = max_memory_mb or local_max_memory_mb()
     if bundle is not None:
-        (out_dir / BUNDLE_NAME).write_bytes(bundle)
         source = f"{OUTPUT_DIR}/{BUNDLE_NAME}"
         inputs = {source: bundle}
         sources = bundle_sources(bundle)
@@ -800,64 +942,79 @@ def build_bitstream(
         *(["1"] if solve_cycle_counter else []),
     ]
     started_at = _utc_now()
-    proc = _run_container(
-        "build", options, digest, argv, inputs=inputs, outputs=_BUILD_OUTPUTS,
-        out_dir=out_dir,
-    )
-    # Replaced or removed while the build ran: the results go to the folder
-    # as it is now.
-    out_dir.mkdir(parents=True, exist_ok=True)
-    bit = out_dir / "design.bit"
-    summary = build_summary(out_dir, platform)
-    log = proc.stdout + proc.stderr
-    if summary:
-        log += ("\n" if log and not log.endswith("\n") else "") + summary + "\n"
-    (out_dir / "build.log").write_text(log)
-    if proc.returncode != 0 or not bit.exists():
-        tail = (proc.stderr or proc.stdout).strip()[-2000:]
-        hint = ""
-        if "build_gateware timed out" in log:
-            hint = (
-                f"\nThe gateware stage hit its {timeout}s limit. Allow more "
-                "time with App(..., build_timeout=SECONDS), "
-                "mrg run --local --build-timeout SECONDS, or $MRG_BUILD_TIMEOUT."
-            )
-        raise LocalBuildError(
-            f"local build failed (rc={proc.returncode}); full log in "
-            f"{out_dir / 'build.log'}\n{tail}{hint}"
+    # Everything is made in this run's own staging folder and published into
+    # out_dir at the end: out_dir changes only once, from one complete build
+    # to the next, whatever other runs are doing (see the module docstring).
+    # An interrupted build leaves out_dir as it was.
+    with _staging(out_dir) as stage:
+        if bundle is not None:
+            (stage / BUNDLE_NAME).write_bytes(bundle)
+        proc = _run_container(
+            "build", options, digest, argv, inputs=inputs,
+            outputs=_BUILD_OUTPUTS, out_dir=stage,
         )
+        bit = stage / "design.bit"
+        summary = build_summary(stage, platform)
+        log = proc.stdout + proc.stderr
+        if summary:
+            log += ("\n" if log and not log.endswith("\n") else "") + summary + "\n"
+        (stage / "build.log").write_text(log)
+        if proc.returncode != 0 or not bit.exists():
+            # The failed build's logs replace the previous build: out_dir
+            # shows the last build's outcome, and offers nothing to reuse.
+            bit.unlink(missing_ok=True)
+            _publish(out_dir, stage)
+            tail = (proc.stderr or proc.stdout).strip()[-2000:]
+            hint = ""
+            if "build_gateware timed out" in log:
+                hint = (
+                    f"\nThe gateware stage hit its {timeout}s limit. Allow more "
+                    "time with App(..., build_timeout=SECONDS), "
+                    "mrg run --local --build-timeout SECONDS, or $MRG_BUILD_TIMEOUT."
+                )
+            raise LocalBuildError(
+                f"local build failed (rc={proc.returncode}); full log in "
+                f"{out_dir / 'build.log'}\n{tail}{hint}"
+            )
 
-    manifest: dict = {"target": "ecp5"}
-    if slot_id is not None:
-        manifest["slot_id"] = slot_id
-    manifest.update(
-        bitstream_sha256=hashlib.sha256(bit.read_bytes()).hexdigest(),
-        image_digest=digest,
-        sys_clk_freq=clk,
-        built_at=_utc_now(),
-    )
-    if (rev := _source_revision(design.parent)) is not None:
-        manifest["source_revision"] = rev
-    # Only with the counter asked for: a server from before these manifest
-    # fields refuses unknown ones, and a plain build has no use for them.
-    if solve_cycle_counter:
-        reported = _pipeline_report(out_dir)
-        hz = reported.get("design_clock_hz")
-        if isinstance(hz, int | float) and not isinstance(hz, bool) and hz > 0:
-            manifest["design_clock_hz"] = float(hz)
-        manifest["solve_cycle_counter"] = reported.get("solve_cycle_counter") is True
-    (out_dir / "manifest.json").write_text(_manifest_text(manifest, sources))
-    _write_cache_record(out_dir, key, manifest["bitstream_sha256"], started_at)
+        bit_data = bit.read_bytes()
+        manifest: dict = {"target": "ecp5"}
+        if slot_id is not None:
+            manifest["slot_id"] = slot_id
+        manifest.update(
+            bitstream_sha256=_sha256(bit_data),
+            image_digest=digest,
+            sys_clk_freq=clk,
+            built_at=_utc_now(),
+        )
+        if (rev := _source_revision(design.parent)) is not None:
+            manifest["source_revision"] = rev
+        # Only with the counter asked for: a server from before these manifest
+        # fields refuses unknown ones, and a plain build has no use for them.
+        if solve_cycle_counter:
+            reported = _pipeline_report(stage)
+            hz = reported.get("design_clock_hz")
+            if isinstance(hz, int | float) and not isinstance(hz, bool) and hz > 0:
+                manifest["design_clock_hz"] = float(hz)
+            manifest["solve_cycle_counter"] = (
+                reported.get("solve_cycle_counter") is True
+            )
+        (stage / "manifest.json").write_text(_manifest_text(manifest, sources))
+        record = _cache_record(
+            key, manifest["bitstream_sha256"], started_at,
+            len(log.encode()),
+        )
+        _publish(out_dir, stage, record=record)
     return LocalBitstream(
-        path=bit, manifest=manifest, summary=summary, sources=sources,
-        started_at=started_at,
+        path=out_dir / "design.bit", manifest=manifest, summary=summary,
+        sources=sources, started_at=started_at, data=bit_data, log=log,
     )
 
 
 # -- reusing a previous build ------------------------------------------------------
 
 #: The record of a finished build's inputs, in ``out_dir``. Written last, only
-#: after a successful build; ``clear_outputs`` deletes it first.
+#: after a successful build (``_publish``); ``clear_outputs`` deletes it first.
 CACHE_NAME = "build-cache.json"
 #: Part of every cache key. Bump it when a change to this SDK changes the
 #: bitstream a build makes in a way the key's other inputs don't capture (the
@@ -935,22 +1092,19 @@ def cache_key(inputs: dict) -> str:
     return _sha256(text.encode())
 
 
-def _write_cache_record(
-    out_dir: Path, key: str, bitstream_sha256: str, started_at: str
-) -> None:
-    record = {
+def _cache_record(
+    key: str, bitstream_sha256: str, started_at: str, build_log_bytes: int
+) -> dict:
+    """The cache record ``_publish`` writes last into ``out_dir``."""
+    return {
         "cache_version": CACHE_VERSION,
         "key": key,
         "bitstream_sha256": bitstream_sha256,
         "started_at": started_at,
+        # The build's own log; an older SDK's slot patch appended to it, and
+        # a reuse leaves that part out.
+        "build_log_bytes": build_log_bytes,
     }
-    log = out_dir / "build.log"
-    if log.exists():
-        # A slot patch appends to build.log; a reuse trims that off again.
-        record["build_log_bytes"] = log.stat().st_size
-    tmp = out_dir / (CACHE_NAME + ".tmp")
-    tmp.write_text(json.dumps(record, indent=2) + "\n")
-    tmp.replace(out_dir / CACHE_NAME)
 
 
 def _read_json(path: Path) -> dict | None:
@@ -963,41 +1117,55 @@ def _read_json(path: Path) -> dict | None:
 
 def _reusable(out_dir: Path, key: str, platform: str) -> LocalBitstream | None:
     """The finished build in ``out_dir`` if its inputs had cache key ``key``
-    and its files are intact; else None (then build as usual)."""
-    record = _read_json(out_dir / CACHE_NAME)
-    if (
-        record is None
-        or record.get("cache_version") != CACHE_VERSION
-        or record.get("key") != key
-    ):
+    and its files are intact (``design.bit``'s sha256 is the one both the
+    record and ``manifest.json`` name); else None (then build as usual).
+
+    Read under ``out_dir``'s lock, so never while a build is publishing
+    there; the result carries the bitstream's bytes as checked."""
+    if not (out_dir / CACHE_NAME).is_file():
         return None
-    on_disk = _read_json(out_dir / "manifest.json")
-    if on_disk is None:
-        return None
-    bit = out_dir / "design.bit"
-    try:
-        actual = _sha256(bit.read_bytes())
-    except OSError:
-        return None
-    recorded = record.get("bitstream_sha256")
-    if not actual == recorded == on_disk.get("bitstream_sha256"):
-        return None
-    sources = on_disk.pop("sources", [])
-    manifest = on_disk
-    # What a slot patch of the last run left: the next one writes its own.
-    for pattern in ("design.slot*.bit", "manifest.slot*.json", "identity_*.hex"):
-        for path in out_dir.glob(pattern):
-            if path.is_file():
-                path.unlink()
-    log = out_dir / "build.log"
-    size = record.get("build_log_bytes")
-    if isinstance(size, int) and log.exists() and log.stat().st_size > size:
-        with open(log, "r+b") as f:
-            f.truncate(size)
+    with _locked(out_dir / LOCK_NAME):
+        record = _read_json(out_dir / CACHE_NAME)
+        if (
+            record is None
+            or record.get("cache_version") != CACHE_VERSION
+            or record.get("key") != key
+        ):
+            return None
+        on_disk = _read_json(out_dir / "manifest.json")
+        if on_disk is None:
+            return None
+        bit = out_dir / "design.bit"
+        try:
+            data = bit.read_bytes()
+        except OSError:
+            return None
+        recorded = record.get("bitstream_sha256")
+        if not _sha256(data) == recorded == on_disk.get("bitstream_sha256"):
+            return None
+        sources = on_disk.pop("sources", [])
+        manifest = on_disk
+        # What a slot patch of the last run left: the next one writes its own.
+        for pattern in ("design.slot*.bit", "manifest.slot*.json", "identity_*.hex"):
+            for path in out_dir.glob(pattern):
+                if path.is_file():
+                    path.unlink()
+        try:
+            log_bytes = (out_dir / "build.log").read_bytes()
+        except OSError:
+            log_bytes = b""
+        size = record.get("build_log_bytes")
+        if isinstance(size, int) and len(log_bytes) > size:
+            # An older SDK's slot patch appended its output to build.log.
+            log_bytes = log_bytes[:size]
+            with open(out_dir / "build.log", "r+b") as f:
+                f.truncate(size)
+        summary = build_summary(out_dir, platform)
     return LocalBitstream(
-        path=bit, manifest=manifest, summary=build_summary(out_dir, platform),
+        path=bit, manifest=manifest, summary=summary,
         sources=sources if isinstance(sources, list) else [],
         started_at=record.get("started_at"), reused=True,
+        data=data, log=log_bytes.decode(errors="replace"),
     )
 
 

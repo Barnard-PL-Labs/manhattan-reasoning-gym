@@ -20,6 +20,10 @@
   `error:` lines add that running the same command again flashes the kept
   bitstream without rebuilding.
 
+- `LocalBitstream` has `data` (the bitstream's bytes, as its manifest
+  describes) and `log`; `_client.upload_bitstream` takes `bitstream=` bytes
+  and `build_log=` as bytes too.
+
 ### Fixed
 - Local builds (`mrg run --local`) and the build-slot identity patch no longer
   bind-mount the build folder into the container: the inputs are copied into
@@ -33,6 +37,36 @@
   always removed (`docker rm -f`), also on failure or Ctrl-C; its name starts
   with `mrg-local-build-` (`mrg-local-patch-` for the patch).
 
+- Two `mrg run` of the same app at once (same `build/<name>/`) no longer
+  trip over each other. One crashed after its build with `FileNotFoundError`
+  renaming `build/<name>/build-cache.json.tmp`, and since builds aren't
+  bit-for-bit reproducible, one could upload a `design.bit` the other had
+  overwritten (its sha256 not the one in its manifest). Each build (and slot
+  patch) now runs in its own staging folder (`build/<name>/.staging-<random>/`,
+  removed when it ends, also on failure or Ctrl-C; one left by a killed run is
+  removed by a build a day later) and publishes its complete set of files into
+  `build/<name>/` under a lock: the cache record is removed first and written
+  last, so a reuse sees one build's files or builds again, never a mix. Each
+  run uploads its own bitstream's bytes and log, not what the folder holds by
+  then. The bitstream is still at `build/<name>/design.bit` afterwards. An
+  interrupted build leaves the previous build in place (reusable).
+- `mrg cancel JOB` on a job the server won't cancel (409: flashing or
+  finished) prints the server's message as an `error:` line instead of a
+  traceback, and if the job left you a board, the command that releases it
+  (`mrg reset --session ID`).
+- Ctrl-C after the job was created no longer leaves a board held with only a
+  hint (`mrg cancel ID`) the server refuses once the job is flashing: the job
+  is cancelled, or if it is past that, `mrg run` waits up to 30 s (a second
+  Ctrl-C stops waiting) for its board and releases it; failing that it prints
+  the exact `mrg reset --session ID` to run (or says to check `mrg status`).
+  Ctrl-C during the upload of a local build is handled the same way.
+- `mrg` prints `mrg: interrupted` and exits 130 on Ctrl-C instead of a
+  `KeyboardInterrupt` traceback. `App` used from your own script still raises
+  `KeyboardInterrupt` to it.
+- After a refusal on a run that reused a saved build, the message no longer
+  says the bitstream "was built": it says the saved build was reused (nothing
+  was rebuilt) and where it is.
+
 ### Changed
 - `mrg run` prints the server's refusal as one `error: ...` line and exits 1
   instead of a traceback: the board quota (`429 board_quota_exceeded`),
@@ -44,7 +78,7 @@
   says where the built bitstream was kept. Errors without the server's error
   code (a crash, a proxy's page) keep their traceback.
 - `_client.LocalBuildAPIError` has `bitstream` (the path of a bitstream built
-  before the refusal, else None); `message` is now the server's message
+  or reused before the refusal, else None) and `reused`; `message` is now the server's message
   alone, and the error's text says where the bitstream is, as before.
 
 ## 0.6.2 (2026-12-02)

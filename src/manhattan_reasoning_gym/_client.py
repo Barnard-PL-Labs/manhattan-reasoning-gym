@@ -518,11 +518,21 @@ class PeripheralsUnsupported(RuntimeError):
     """The server predates board peripherals (no ``GET /peripherals``)."""
 
 
+def peripheral_available(entry: dict) -> bool:
+    """Whether a board with this peripheral is free now: ``available``, or on
+    an older server that sent counts, ``free > 0``."""
+    if "available" in entry:
+        return bool(entry["available"])
+    return bool(entry.get("free"))
+
+
 def list_peripherals(api_key: str, api_url: str) -> list[dict]:
     """The board peripherals you can ask for (``App(peripherals=[...])``):
     ``name``, ``kind``, ``bus``, ``address``, ``io_voltage``, ``pins``
     (signal -> ``{"site": FPGA ball, "header_pin": ...}``), ``notes``, and
-    ``boards`` / ``free``, how many boards have it and how many are idle.
+    ``available``: whether a board with it is idle and in service now (see
+    ``peripheral_available``; servers before it sent ``boards``/``free``
+    counts instead).
 
     Raises:
         PeripheralsUnsupported: The server has no peripherals endpoint.

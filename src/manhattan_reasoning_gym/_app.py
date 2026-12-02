@@ -580,7 +580,8 @@ class App:
     def _upload(self, job_id: str, built) -> None:
         """Upload a local build, with what the dashboard shows for it: the
         design's name, command line and project (as ``_program`` sends with
-        a cloud build), the build's start time and its ``build.log``."""
+        a cloud build), the build's start time, its ``build.log`` and the
+        list of files it built."""
         _client.upload_bitstream(
             job_id, built.path, built.manifest, self.api_key, self.api_url,
             filename=Path(self.design).name,
@@ -588,6 +589,7 @@ class App:
             project=self.name,
             build_started_at=built.started_at,
             build_log=built.path.parent / "build.log",
+            sources=built.sources,
         )
 
     def _wait_for_board(self, job_id: str) -> None:

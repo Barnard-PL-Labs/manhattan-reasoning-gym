@@ -143,8 +143,11 @@ def test_upload_bitstream_sends_dashboard_fields_and_the_log_tail(
         "j1", bit, {}, "key", "https://api.example",
         filename="/home/u/proj/design.v", command="mrg run app.py",
         project="gcd_crc", build_started_at="2026-12-01T10:00:00Z",
-        build_log=log,
+        build_log=log, sources=[{"path": "design.v", "sha256": "a" * 64}],
     )
+    assert json.loads(seen["data"]["sources"]) == [
+        {"path": "design.v", "sha256": "a" * 64}
+    ]
     assert seen["data"]["filename"] == "design.v"
     assert seen["data"]["command"] == "mrg run app.py"
     assert seen["data"]["project"] == "gcd_crc"
@@ -752,6 +755,7 @@ def test_local_upload_carries_the_dashboard_fields(
     assert sent["command"]
     assert sent["build_log"] == tmp_path / "build.log"
     assert "build_started_at" in sent
+    assert "sources" in sent
 
 
 def test_build_first_then_upload_to_a_flash_time_server(

@@ -294,16 +294,18 @@ def upload_bitstream(
     project: str | None = None,
     build_started_at: str | None = None,
     build_log=None,
+    sources: list | None = None,
 ) -> dict:
     """Upload a locally built ``.bit`` and its manifest; the server queues a flash.
 
     The keyword arguments are only for the web dashboard, like ``submit``'s
     ``command``/``project``: the design file's name, the command line, the
     project name, when the build started (ISO 8601, same clock as the
-    manifest's ``built_at``) and the path of ``build.log``, whose last
-    ``BUILD_LOG_UPLOAD_BYTES`` are sent. They go as extra form fields, never
-    in the manifest (the server refuses manifest fields it doesn't know); a
-    server from before them ignores them.
+    manifest's ``built_at``), the path of ``build.log`` (its last
+    ``BUILD_LOG_UPLOAD_BYTES`` are sent) and ``sources``, the files built
+    (``[{"path", "sha256"}]``, as in ``manifest.json``). They go as extra
+    form fields, never in the manifest (the server refuses manifest fields
+    it doesn't know); a server from before them ignores them.
     """
     data = {"manifest": json.dumps(manifest)}
     if filename:
@@ -314,6 +316,8 @@ def upload_bitstream(
         data["project"] = project[:100]
     if build_started_at:
         data["build_started_at"] = build_started_at
+    if sources:
+        data["sources"] = json.dumps(sources)
     log = _log_tail(build_log) if build_log else None
     with open(bitstream_path, "rb") as f:
         files = {"file": (os.path.basename(str(bitstream_path)), f)}

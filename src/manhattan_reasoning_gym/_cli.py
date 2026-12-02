@@ -620,15 +620,16 @@ def cmd_peripherals(args: argparse.Namespace) -> None:
     if not offered:
         print("\n  No board has any peripherals right now.\n")
         return
-    header = f"  {'NAME':<12}  {'KIND':<10}  {'BUS':<6}  {'BOARDS':>6}  {'FREE':>4}"
+    header = f"  {'NAME':<12}  {'KIND':<10}  {'BUS':<6}  {'AVAILABLE NOW'}"
     print()
     print(_c(header, _BOLD))
     print(_c("  " + "─" * (len(header) - 2), _DIM))
     for p in offered:
         bus = p.get("bus") or "-"
+        now = _client.peripheral_available(p)
         print(
             f"  {p['name']:<12}  {p['kind']:<10}  {bus:<6}  "
-            f"{p['boards']:>6}  {p['free']:>4}"
+            + (_c("yes", _GREEN) if now else _c("no (a build waits for one)", _YELLOW))
         )
         details = []
         if p.get("address"):

@@ -18,6 +18,11 @@
   `reset` take it.
 
 ### Changed
+- `mrg peripherals` shows whether a board with each peripheral is free now
+  (AVAILABLE NOW yes/no) instead of how many boards have it and how many are
+  free; the server no longer sends counts (`available` in
+  `_client.list_peripherals`, read with `_client.peripheral_available`, which
+  also understands an older server's counts).
 
 - A bad `$MRG_BUILD` and an unknown `--peripheral` make `mrg run` print one
   `error: ...` line and exit 1 instead of a traceback. In Python they raise

@@ -20,8 +20,7 @@ IMU = {
         "sda": {"site": "D13", "header_pin": "J39.16"},
     },
     "notes": "GY-521 on J39",
-    "boards": 1,
-    "free": 1,
+    "available": True,
 }
 
 
@@ -226,3 +225,25 @@ def test_mrg_status_shows_a_sessions_peripherals(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["mrg", "status", "--api-key", "k"])
     _cli.main()
     assert "board has: mpu6050" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("entry", "now"),
+    [
+        ({"available": True}, True),
+        ({"available": False}, False),
+        ({"boards": 2, "free": 1}, True),  # a server from before `available`
+        ({"boards": 1, "free": 0}, False),
+        ({}, False),
+    ],
+)
+def test_peripheral_available(entry, now):
+    assert _client.peripheral_available(entry) is now
+
+
+def test_mrg_peripherals_shows_availability_not_counts(server, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["mrg", "peripherals", "--api-key", "k"])
+    _cli.main()
+    out = capsys.readouterr().out
+    assert "AVAILABLE NOW" in out and "yes" in out
+    assert "BOARDS" not in out and "FREE" not in out

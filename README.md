@@ -240,8 +240,9 @@ gets a new one.
 ### Board peripherals
 
 Some boards have extra hardware wired to a header, such as an MPU-6050 IMU.
-`mrg peripherals` lists what you can ask for, how many boards have it, how
-many are free, and where its signals are wired (FPGA ball and header pin).
+`mrg peripherals` lists what you can ask for, whether a board with it is free
+right now, and where its signals are wired (FPGA ball and header pin). It
+doesn't say which boards have it or how many.
 It also lists what every board has, such as the LAN8720 Ethernet module on
 J40: that's standard equipment, so there's nothing to ask for. To ask for a peripheral:
 

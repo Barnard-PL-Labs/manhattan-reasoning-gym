@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-02)
+
+The default build image is now mrg-sandbox `78f83a81342f` (user GPIO on header J39, structured nextpnr report).
 
 ### Added
 

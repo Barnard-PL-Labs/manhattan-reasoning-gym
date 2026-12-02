@@ -28,7 +28,7 @@ IMAGE = "ghcr.io/manhattanreasoning/mrg-sandbox:latest"
 
 UP_TO_DATE = [
     "latest: Pulling from manhattanreasoning/mrg-sandbox\n",
-    "Digest: sha256:6ecaf8ad1b02\n",
+    "Digest: sha256:63d944155353\n",
     f"Status: Image is up to date for {IMAGE}\n",
     f"{IMAGE}\n",
 ]
@@ -39,7 +39,7 @@ DOWNLOADING = [
     "2f990bb0b794: Download complete\n",
     "2f990bb0b794: Pull complete\n",
     "0368e22f8728: Pull complete\n",
-    "Digest: sha256:6ecaf8ad1b02\n",
+    "Digest: sha256:63d944155353\n",
     f"Status: Downloaded newer image for {IMAGE}\n",
 ]
 
@@ -885,9 +885,9 @@ def test_docker_memory_is_read_from_docker_info(raw, expected):
 
 #: What the cloud build pins today (Manhattan-Reasoning-Cloud
 #: infra/fargate/Dockerfile SANDBOX_TAG / SANDBOX_DIGEST). Bump with it.
-CLOUD_SANDBOX_TAG = "1d5e78d5346b"
+CLOUD_SANDBOX_TAG = "78f83a81342f"
 CLOUD_SANDBOX_DIGEST = (
-    "sha256:6ecaf8ad1b02eabc37784590edfefca000c0c7de772e6c97c8b039e91d4ab843"
+    "sha256:63d944155353a114e736cc6f73c03c4a6bdce96e38a29a24d24398729aa51fcd"
 )
 
 

@@ -29,11 +29,11 @@ For local synth/PnR and sandboxing, pull the pinned toolchain image once (the
 SDK runs it for you — you never install yosys/nextpnr/LiteX):
 
 ```bash
-docker pull ghcr.io/manhattanreasoning/mrg-sandbox@sha256:6ecaf8ad1b02eabc37784590edfefca000c0c7de772e6c97c8b039e91d4ab843
+docker pull ghcr.io/manhattanreasoning/mrg-sandbox@sha256:63d944155353a114e736cc6f73c03c4a6bdce96e38a29a24d24398729aa51fcd
 ```
 
 Each SDK release pins the image by digest: the same one the cloud build runs
-(mrg-sandbox commit `1d5e78d5346b`), so a local build can't drift from the
+(mrg-sandbox commit `78f83a81342f`), so a local build can't drift from the
 cloud's toolchain when the image's `latest` tag moves. `$MRG_LOCAL_BUILD_IMAGE`
 (`mrg run --local`) and `$MRG_SANDBOX_IMAGE` (`mrg synth`/`pnr`) choose another
 image (see [Environment variables](#environment-variables)).
@@ -452,8 +452,8 @@ the variable.
 | `MRG_SOLVE_CYCLE_COUNTER` | `1` builds the SoC with the solve-cycle counter (`App(solve_cycle_counter=...)`, `--solve-cycle-counter`) | off |
 | `MRG_BUILD` | Where `mrg run` builds: `local`, `cloud` or `auto` (`App(local=...)`, `--local`/`--cloud`) | `auto`: local when Docker is usable, else cloud |
 | `MRG_BUILD_PLATFORM` | Docker platform for local builds, e.g. `linux/amd64` (`--platform`) | this machine's native platform |
-| `MRG_LOCAL_BUILD_IMAGE` | Image `mrg run --local` builds in | the pinned `mrg-sandbox@sha256:6ecaf8ad…` |
-| `MRG_SANDBOX_IMAGE` | Image `mrg synth`/`mrg pnr` run in | the pinned `mrg-sandbox@sha256:6ecaf8ad…` |
+| `MRG_LOCAL_BUILD_IMAGE` | Image `mrg run --local` builds in | the pinned `mrg-sandbox@sha256:63d94415…` |
+| `MRG_SANDBOX_IMAGE` | Image `mrg synth`/`mrg pnr` run in | the pinned `mrg-sandbox@sha256:63d94415…` |
 | `MRG_BUILD_DIR` | Output folder for `mrg run --local` (`App(build_dir=...)`, `--build-dir`) | `./build/<app name>/` |
 | `MRG_BUILD_TIMEOUT` | Seconds the gateware stage of a local build may take (`App(build_timeout=...)`, `--build-timeout`) | no limit |
 | `MRG_BUILD_MAX_MEMORY_MB` | Place-and-route memory ceiling of a local build, in MB | 26624 (the cloud's), capped at Docker's memory |

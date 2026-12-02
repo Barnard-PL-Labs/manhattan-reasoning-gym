@@ -266,8 +266,54 @@ def cmd_run(args: argparse.Namespace) -> None:
             sys.exit(f"error: {exc.cli_message()}")
         except (BuildModeError, _app.UnknownPeripheral) as exc:
             sys.exit(f"error: {exc}")
+        except (_client.LocalBuildAPIError, requests.HTTPError) as exc:
+            message = _refusal_message(exc)
+            if message is None:
+                raise
+            sys.exit(message)
 
     app._entrypoint()
+
+
+#: A line of advice after the server's message, for refusals it helps with.
+_REFUSAL_HINTS = {
+    "board_quota_exceeded": (
+        "see 'mrg status'; 'mrg reset --session ID' releases a board, "
+        "'mrg cancel JOB' cancels a build"
+    ),
+}
+
+
+def _refusal_message(exc: Exception) -> str | None:
+    """The ``error: ...`` text for a request the server deliberately refused
+    (an error code and a message: board quota, billing, an inactive account,
+    no capacity) or for not being signed in; None for anything else (a
+    server crash, a proxy's error page, a refusal we don't expect), which
+    keeps its traceback."""
+    bitstream = None
+    if isinstance(exc, _client.LocalBuildAPIError):
+        status, code, message = exc.status, exc.code, exc.message
+        bitstream = exc.bitstream
+        structured = code != "http_error"
+    else:
+        refusal = _client.server_refusal(exc.response)
+        status = exc.response.status_code if exc.response is not None else None
+        structured = refusal is not None
+        if structured:
+            status, code, message = refusal
+    if status == 401:
+        return (
+            "error: this needs you to be signed in.\n"
+            "  run 'mrg login', set $MRG_API_KEY, or pass --api-key"
+        )
+    if not structured or not (400 <= status < 500 or status == 503):
+        return None
+    lines = [f"error: {message} ({status} {code})"]
+    if code in _REFUSAL_HINTS:
+        lines.append(f"  {_REFUSAL_HINTS[code]}")
+    if bitstream is not None:
+        lines.append(f"  the bitstream was built and is kept at {bitstream}")
+    return "\n".join(lines)
 
 
 def _print_server_version(api_url: str) -> None:

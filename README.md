@@ -267,7 +267,7 @@ for that. Without Docker it builds nowhere: it stops and says how to fix it,
 for example:
 
 ```
-error: Docker not found. mrg run builds on this machine by default: install Docker (https://docs.docker.com/get-docker/) and run this again. To build in the cloud instead, pass --cloud (App(..., local=False)) or set MRG_BUILD=cloud.
+error: Docker not found. mrg run builds on this machine by default: install Docker (https://docs.docker.com/get-docker/) and run this again. Please fix this rather than switching to the cloud: local builds are preferred, as they are usually much faster and don't wait in the shared cloud build queue. Only if Docker can't be used on this machine, build in the cloud with --cloud (App(..., local=False)) or MRG_BUILD=cloud.
 ```
 
 The cloud builds only when you ask for it:

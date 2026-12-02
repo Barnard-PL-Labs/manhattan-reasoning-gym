@@ -46,8 +46,10 @@ MIN_BUILD_MEMORY_MB = 3584
 
 #: How to build in the cloud instead, for auto-mode errors.
 CLOUD_HINT = (
-    "To build in the cloud instead, pass --cloud (App(..., local=False)) "
-    "or set MRG_BUILD=cloud."
+    "Please fix this rather than switching to the cloud: local builds are "
+    "preferred, as they are usually much faster and don't wait in the shared "
+    "cloud build queue. Only if Docker can't be used on this machine, build "
+    "in the cloud with --cloud (App(..., local=False)) or MRG_BUILD=cloud."
 )
 
 

@@ -12,10 +12,12 @@ program **real cloud FPGAs** — all from one package.
 | --- | --- | --- |
 | `mrg.build` | local synth / place-and-route reports (no board) | Docker |
 | `mrg.Sandbox` | run an agent in a locked container that promotes to silicon | Docker |
-| `mrg.cloud` | program + drive a real ECP5 over the cloud | API key |
+| `mrg.cloud` | program + drive a real ECP5 over the cloud | API key (Docker to build locally) |
 
 > Cloud FPGA access requires an **allowlisted API key** (`mrg login`). Local
 > synth/PnR and sandboxing need only **Docker** — no toolchain to install.
+> With Docker running, `mrg run` also builds the bitstream on your machine;
+> without it, it builds in the cloud.
 
 ## Install
 
@@ -38,7 +40,9 @@ image (see [Environment variables](#environment-variables)).
 
 The image is about 1.7 GB compressed. If it isn't pulled yet, the first local
 build pulls it and shows which image and how big while it downloads. When the
-image is already here, nothing is printed.
+image is already here, nothing is printed. Give Docker at least 4 GB of memory
+(Docker Desktop: Settings > Resources); with less, local builds print a
+warning.
 
 If your system Python is broken or externally managed, the robust path is
 `uv venv && uv pip install manhattan-reasoning-gym`.
@@ -52,6 +56,7 @@ export MRG_API_KEY=...        # or: mrg login --github-token <no-scope PAT>
 mrg synth examples/design.py  # JSON report on stdout, ~seconds
 mrg pnr   examples/design.py  # JSON report (fmax_mhz, timing_met), ~tens of seconds
 mrg run   examples/app.py     # programs a real FPGA, ~2-3 min first time
+                              # (builds locally if Docker runs, else in the cloud)
 mrg reset                     # free the board when done (async, ~1 min)
 ```
 
@@ -251,14 +256,50 @@ every matching board is busy, the build waits for one. A name no board has,
 or one whose boards are all out of service, is refused before anything is
 built.
 
-Asking for a peripheral only reserves the board. Your design can't drive the
-peripheral's pins yet: that needs user GPIO, which isn't available.
+Your design reaches the peripheral's pins through the user GPIO ports on
+header J39; `examples/mpu6050` reads the IMU this way.
+
+### Where the bitstream is built: local by default
+
+`mrg run` builds the bitstream on your machine and uses the cloud only to
+flash and run it whenever Docker is usable, for single- and multi-file
+designs alike. Otherwise it builds in the cloud, as before, and prints one line saying
+why, for example:
+
+```
+[my_design] Docker not found: building in the cloud. Install Docker to build locally (--cloud or MRG_BUILD=cloud skips this check).
+```
+
+| Choice | Builds |
+|---|---|
+| nothing (auto) | locally if Docker answers, else in the cloud |
+| `mrg run --local`, `App(..., local=True)` | locally, or fails with the reason |
+| `mrg run --cloud`, `App(..., local=False)` | in the cloud, without checking Docker |
+| `$MRG_BUILD=local\|cloud\|auto` | the default when neither the flag nor `local=` is given |
+
+The flag or `local=` wins over `$MRG_BUILD`, which wins over auto. Auto's
+check is one `docker info` (it never pulls the image, prompts or waits on
+input), so services and CI without Docker keep building in the cloud. If the
+build image can't be pulled (offline, say) auto builds in the cloud too; an
+explicit `--local` fails instead.
+
+A multi-file design (one that `--source`, `--include-dir`, or discovery finds
+more files for) is built locally from the same source bundle the cloud would
+receive, so it builds exactly the files a cloud build would, including ones
+outside the design's folder (`include_dir=".."`). The bundle is kept as
+`project.zip` in the build folder. Only a build image too old to build
+bundles (a custom `$MRG_LOCAL_BUILD_IMAGE`) sends a multi-file design to the
+cloud in auto mode, with a one-line note; `--local` then fails.
+
+When auto picks a local build and the image isn't here yet, one line says the first build downloads
+it, then the pull shows its progress. If Docker has under 4 GB of memory
+(`docker info` MemTotal), the build still runs locally but prints a warning
+naming the setting to raise.
 
 ### Build locally, run in the cloud: `mrg run --local`
 
-`mrg run --local` builds the bitstream on your machine and uses the cloud only
-to flash and run it. It is useful when the server build queue is busy or you
-want the build log on your disk.
+A local build keeps the build log on your disk and doesn't wait for the
+server's build queue.
 
 It builds in the public toolchain image,
 `ghcr.io/manhattanreasoning/mrg-sandbox`, which carries the same build pipeline
@@ -306,11 +347,16 @@ identity ROM):
 
 1. Builds the design in Docker (`--network=none`) **before** asking the server
    for anything, so no reservation can expire however long the build takes.
+   The container sees only the selected sources: the single design file
+   (mounted read-only) or the multi-file source bundle, never the rest of the
+   design's folder.
    Every build is the same for every board: the board's network identity is a
    fixed placeholder that the board host replaces when it flashes the board.
    Output goes to `./build/<app name>/` in the current directory, holding
-   `design.bit`, `manifest.json` (sha256, image digest, git revision),
-   `build.log` and nextpnr's `litex.log`. Each build replaces the previous
+   `design.bit`, `manifest.json` (sha256, image digest, git revision, and
+   under `sources` every file the build used with its sha256, paths as in the
+   bundle), `build.log` and nextpnr's `litex.log` (plus `project.zip` for a
+   multi-file design). `sources` stays on your disk; it isn't uploaded. Each build replaces the previous
    build's files there and leaves other files alone. The bitstream and folder
    paths are printed when the build finishes, and so is a timing/utilisation
    summary (target part, Fmax per clock, resource use, stage times). Choose
@@ -331,7 +377,8 @@ ROM, the SDK falls back to the old order: reserve a slot, build for it, upload
 before the deadline (30 min by default; past it the upload gets `410` and you
 run `mrg run --local` again).
 
-In Python, use `mrg.cloud.App(..., local=True)`. Notes:
+In Python, `mrg.cloud.App(...)` builds the same way (auto by default);
+`local=True` forces a local build. Notes:
 
 - Needs Docker. The image is pinned by digest per SDK release (the cloud
   build's). Set `$MRG_LOCAL_BUILD_IMAGE` to use another: a sha tag
@@ -356,7 +403,8 @@ In Python, use `mrg.cloud.App(..., local=True)`. Notes:
   Desktop's settings for large designs). A ceiling above what Docker has could
   never be reached: the kernel would kill the build first, with no log saying
   why. Set `$MRG_BUILD_MAX_MEMORY_MB` to choose another.
-- Single design file only (`--include-dir` / `--source` are not supported yet).
+- Multi-file designs build from the cloud's source bundle (see above), with
+  the same limits ([Multi-file cloud designs](#multi-file-designs)).
 
 ## Authentication (cloud only)
 
@@ -402,6 +450,7 @@ the variable.
 | `MRG_SYS_CLK_FREQ` | SoC compute clock in Hz (`App(sys_clk_freq=...)`, `--sys-clk`) | 50000000 |
 | `MRG_TIMING_TARGET_MHZ` | Place-and-route timing target in MHz (`App(timing_target_mhz=...)`, `--timing-target-mhz`) | the sys clock |
 | `MRG_SOLVE_CYCLE_COUNTER` | `1` builds the SoC with the solve-cycle counter (`App(solve_cycle_counter=...)`, `--solve-cycle-counter`) | off |
+| `MRG_BUILD` | Where `mrg run` builds: `local`, `cloud` or `auto` (`App(local=...)`, `--local`/`--cloud`) | `auto`: local when Docker is usable, else cloud |
 | `MRG_BUILD_PLATFORM` | Docker platform for local builds, e.g. `linux/amd64` (`--platform`) | this machine's native platform |
 | `MRG_LOCAL_BUILD_IMAGE` | Image `mrg run --local` builds in | the pinned `mrg-sandbox@sha256:6ecaf8ad…` |
 | `MRG_SANDBOX_IMAGE` | Image `mrg synth`/`mrg pnr` run in | the pinned `mrg-sandbox@sha256:6ecaf8ad…` |
@@ -419,9 +468,10 @@ mrg pnr   <design.py> [--sys-clk-mhz N] [--timing-target-mhz N] [--target-mhz N]
           [--platform P]
                                             # local full-SoC place & route
 mrg run   <file.py> [--no-program] [--session ID]  # reconnect to your session, no rebuild
-mrg run   <file.py> --local [--build-dir DIR] [--build-timeout SECONDS]
+mrg run   <file.py> [--local | --cloud] [--build-dir DIR] [--build-timeout SECONDS]
                     [--platform linux/amd64|linux/arm64]
-                                            # build on this machine (Docker), upload, then run
+                                            # build here if Docker runs, else in the cloud;
+                                            # --local / --cloud force one
 mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter
 mrg run   <file.py> --peripheral NAME       # a board with this peripheral (repeatable)
 mrg peripherals [--json]                    # peripherals you can ask for, with pins
@@ -461,7 +511,7 @@ ruff check . && pytest -q
 
 MIT — see [LICENSE](https://github.com/ManhattanReasoning/manhattan-reasoning-sdk/blob/main/LICENSE).
 
-### Multi-file cloud designs
+### Multi-file designs
 
 Provide the top-level design file. The SDK automatically finds local Python
 imports, Verilog module instances, literal `include` headers, and literal
@@ -519,7 +569,9 @@ compressed and 16 MiB expanded including metadata. Discovery scans at most
 4096 directory entries and 16 MiB of source text; choose a smaller directory
 or an explicit list if necessary. A design without local dependencies keeps
 the single-file upload format. This requires the matching cloud API/build-image
-update; local `mrg synth`/`mrg pnr` remain single-file commands.
+update. `mrg run` builds the same bundle locally (see
+[Where the bitstream is built](#where-the-bitstream-is-built-local-by-default));
+`mrg synth`/`mrg pnr` remain single-file commands.
 See [the example](examples/multi_file/README.md).
 
 ### What the dashboard shows about a build

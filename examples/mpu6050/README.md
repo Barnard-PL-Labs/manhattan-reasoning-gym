@@ -1,0 +1,60 @@
+# mpu6050
+
+Read an MPU-6050 accelerometer/gyro (a GY-521 breakout) over I2C, from a
+design that reaches the board's header J39 through the user GPIO ports.
+
+The design is a small open-drain I2C sequencer. The host composes each I2C
+transaction (`i2c.py`) as a list of steps, the design plays them at 100 kHz
+and records the bus at each step, and the host decodes ACKs and data from
+that record. Bit-level I2C stays in Python, where it's easy to read and
+change. The FPGA only does the timing.
+
+## Wiring
+
+| GY-521 | J39 pin | FPGA ball | GPIO bit |
+| --- | --- | --- | --- |
+| SCL | 17 | E13 | 13 |
+| SDA | 16 | D13 | 12 |
+| VCC | 3.3 V pin (25, 27, 35, 37 or 39) | | |
+| GND | any GND pin | | |
+
+Address 0x68 (AD0 low, the module's default). This is how the GY-521 in
+the lab is wired. J39 pins 16 and 17 are 2.5 V FPGA I/O; the module pulls
+SCL and SDA up to 3.3 V itself, which they tolerate as inputs, and the
+design only ever pulls them low.
+
+## Safety by construction
+
+`gpio_o` is the constant 0 and only the SCL and SDA bits of `gpio_oe` can
+ever be set, so the design can't drive a pin high and can't touch any other
+J39 pin, whatever the host sends.
+
+## Contents
+
+- `design.py` — `I2cSequencer`: step memory, playback, sampling
+- `i2c.py` — I2C transactions as step lists: start, stop, bytes, ACKs, and
+  bus recovery (nine SCL clocks, then STOP)
+- `client_sdk.py` — WHO_AM_I, wake, five accel/gyro/temperature samples,
+  sleep
+- `tests/` — the sequencer in simulation, and the transactions against a
+  software MPU-6050 (no hardware)
+
+## Run
+
+```sh
+pytest examples/mpu6050
+mrg run examples/mpu6050/client_sdk.py
+```
+
+The client sends the bus recovery before its first transaction. Right
+after the FPGA is flashed, the sensor can be stuck mid-byte from whatever
+last talked to it, and the first transaction fails without it.
+
+## Register map
+
+| Word | Byte | Access | Meaning |
+| --- | --- | --- | --- |
+| 0-255 | 0x000-0x3FC | W / R | step k (bit n = pull GPIO pin n low) / pins sampled at step k |
+| 256 | 0x400 | W / R | play steps 0..N-1 / 1 while playing |
+| 257 | 0x404 | RW | clock cycles per step (default 125 = 2.5 us) |
+| 258 | 0x408 | R | ID `0x49324353` ("I2CS") |

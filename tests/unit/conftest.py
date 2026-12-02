@@ -12,3 +12,11 @@ def _no_docker_memory_query(monkeypatch):
     tests' fake ``subprocess.run`` sees only the commands it expects. Tests
     of the ceiling patch ``_docker.memory_mb`` themselves."""
     monkeypatch.setattr(_docker, "memory_mb", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _cloud_builds_by_default(monkeypatch):
+    """``App()`` builds where auto mode decides, which asks the real Docker.
+    Unit tests build in the cloud unless they choose (``local=True``) or
+    test the choice itself (test_build_choice clears this)."""
+    monkeypatch.setenv("MRG_BUILD", "cloud")

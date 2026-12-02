@@ -222,6 +222,17 @@ class LocalBitstream:
     manifest: dict
     #: Human-readable timing/utilisation summary ("" if the log had none).
     summary: str = field(default="")
+    #: The files the build saw: ``[{"path", "sha256"}]``, paths as in the
+    #: source bundle. Written to ``manifest.json`` on disk, but not part of
+    #: the upload ``manifest``: the server refuses fields it doesn't know.
+    sources: list = field(default_factory=list)
+    #: When the build started (ISO 8601 UTC, like ``built_at``). Sent with the
+    #: upload for the dashboard's build time, not in the manifest (see above).
+    started_at: str | None = None
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _image() -> str:
@@ -354,6 +365,36 @@ def parse_identity_hex(text: str) -> list[int]:
     return words
 
 
+#: Where a multi-file build's source bundle goes in ``out_dir``.
+BUNDLE_NAME = "project.zip"
+
+# Runs inside the image: exit 0 if its pipeline builds .zip source bundles
+# (compiler/project.py, added with bundle support to export_design).
+_BUNDLE_PROBE = (
+    "try:\n"
+    "    from cloud_fpga_firmware.compiler.project import unpack_project\n"
+    "except ImportError:\n"
+    "    from cloud_fpga_orchestrator.compiler.project import unpack_project\n"
+)
+
+
+def supports_bundles(image: str, platform: str | None = None) -> bool:
+    """True if ``image``'s pipeline builds multi-file source bundles.
+
+    ``image`` is a digest from ``resolve_image``. One short container run,
+    made only for a multi-file design.
+    """
+    proc = subprocess.run(
+        [
+            "docker", "run", "--rm",
+            "--platform", _docker.build_platform(platform), "--network=none",
+            "--entrypoint", "/bin/sh", image, "-c", _LAUNCH, _BUNDLE_PROBE,
+        ],
+        capture_output=True, text=True,
+    )
+    return proc.returncode == 0
+
+
 def identity_placeholder(
     image: str, platform: str | None = None
 ) -> list[int] | None:
@@ -478,9 +519,12 @@ def patch_identity(
     manifest["bitstream_sha256"] = hashlib.sha256(patched.read_bytes()).hexdigest()
     # manifest.json keeps describing the pristine design.bit next to it.
     (out_dir / f"manifest.slot{slot_id}.json").write_text(
-        json.dumps(manifest, indent=2) + "\n"
+        _manifest_text(manifest, built.sources)
     )
-    return LocalBitstream(path=patched, manifest=manifest, summary=built.summary)
+    return LocalBitstream(
+        path=patched, manifest=manifest, summary=built.summary,
+        sources=built.sources, started_at=built.started_at,
+    )
 
 
 # -- build -----------------------------------------------------------------------
@@ -499,8 +543,20 @@ def build_bitstream(
     build_timeout: int | None = None,
     platform: str | None = None,
     max_memory_mb: int | None = None,
+    bundle: bytes | None = None,
 ) -> LocalBitstream:
     """Build ``design`` into ``out_dir``.
+
+    ``bundle`` is a multi-file design's source bundle
+    (``_project.source_bundle``, the zip a cloud build uploads). It is written
+    to ``out_dir/project.zip`` and the pipeline builds that instead of
+    ``design`` (``supports_bundles`` says whether the image can); ``design``
+    still names the project for the manifest's git revision.
+
+    The container sees only what the build needs: the bundle (in
+    ``/output``), or for a single file just that file, mounted read-only.
+    Nothing else in the design's folder is visible to it. ``manifest.json``
+    lists those files with their sha256 under ``sources``.
 
     ``build_timeout`` caps the gateware stage (yosys + nextpnr), in seconds
     (the image's ``BUILD_TIMEOUT_SECONDS``). None or 0 means no limit. The
@@ -547,6 +603,16 @@ def build_bitstream(
     if max_memory_mb is not None and max_memory_mb <= 0:
         raise ValueError(f"max_memory_mb must be positive, got {max_memory_mb}")
     memory = max_memory_mb or local_max_memory_mb()
+    if bundle is not None:
+        (out_dir / BUNDLE_NAME).write_bytes(bundle)
+        source = f"/output/{BUNDLE_NAME}"
+        mounts: list[str] = []
+        sources = bundle_sources(bundle)
+    else:
+        # Just the file: the rest of its folder stays out of the container.
+        source = f"/design/{design.name}"
+        mounts = ["-v", f"{design}:{source}:ro"]
+        sources = [{"path": design.name, "sha256": _sha256(design.read_bytes())}]
 
     cmd = [
         "docker", "run", "--rm", "--platform", platform, "--network=none",
@@ -555,13 +621,14 @@ def build_bitstream(
         "-e", f"BUILD_SYNTH_TIMEOUT_SECONDS={NO_BUILD_TIMEOUT}",
         "-e", f"BUILD_MAX_MEMORY_MB={memory}",
         *(["-e", "MRG_SOLVE_CYCLE_COUNTER=1"] if solve_cycle_counter else []),
-        "-v", f"{design.parent}:/design:ro",
+        *mounts,
         "-v", f"{out_dir}:/output",
         digest, "-c", _LAUNCH, _BUILD_SCRIPT,
-        f"/design/{design.name}", "" if slot_id is None else str(slot_id),
+        source, "" if slot_id is None else str(slot_id),
         str(clk), str(timing_target_mhz or ""), top or "",
         *(["1"] if solve_cycle_counter else []),
     ]
+    started_at = _utc_now()
     proc = subprocess.run(cmd, capture_output=True, text=True)
     bit = out_dir / "design.bit"
     summary = build_summary(out_dir, platform)
@@ -590,7 +657,7 @@ def build_bitstream(
         bitstream_sha256=hashlib.sha256(bit.read_bytes()).hexdigest(),
         image_digest=digest,
         sys_clk_freq=clk,
-        built_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        built_at=_utc_now(),
     )
     if (rev := _source_revision(design.parent)) is not None:
         manifest["source_revision"] = rev
@@ -602,8 +669,39 @@ def build_bitstream(
         if isinstance(hz, int | float) and not isinstance(hz, bool) and hz > 0:
             manifest["design_clock_hz"] = float(hz)
         manifest["solve_cycle_counter"] = reported.get("solve_cycle_counter") is True
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    return LocalBitstream(path=bit, manifest=manifest, summary=summary)
+    (out_dir / "manifest.json").write_text(_manifest_text(manifest, sources))
+    return LocalBitstream(
+        path=bit, manifest=manifest, summary=summary, sources=sources,
+        started_at=started_at,
+    )
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def bundle_sources(bundle: bytes) -> list[dict]:
+    """The files in a source bundle, in bundle order, with their sha256.
+
+    Paths are as in the bundle (relative to its root); the bundle's own
+    ``mrg-project.json`` is left out.
+    """
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+        return [
+            {"path": info.filename, "sha256": _sha256(archive.read(info))}
+            for info in archive.infolist()
+            if info.filename != "mrg-project.json"
+        ]
+
+
+def _manifest_text(manifest: dict, sources: list) -> str:
+    """``manifest.json``: the upload manifest plus the build's sources."""
+    on_disk = {**manifest, **({"sources": sources} if sources else {})}
+    return json.dumps(on_disk, indent=2) + "\n"
+
 
 
 #: What a build (and a slot patch) writes into ``out_dir``. Cleared before
@@ -611,7 +709,7 @@ def build_bitstream(
 _OUTPUT_GLOBS = (
     "design.bit", "design.slot*.bit", "manifest.json", "manifest.slot*.json",
     "build.log", "litex.log", "stage_timeline.jsonl", "result.json",
-    "identity_placeholder.hex", "identity_*.hex",
+    "identity_placeholder.hex", "identity_*.hex", "project.zip",
 )
 
 

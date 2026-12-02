@@ -12,9 +12,13 @@
   get a plain board, or one with peripherals when no plain board is free and
   nobody is waiting for them. `mrg status` shows a session's peripherals. A
   name no board has (or whose boards are all out of service), or a server
-  too old to honour the request, is refused before anything is built. The design can't drive the pins yet (that needs
-  user GPIO).
+  too old to honour the request, is refused before anything is built. The design drives the pins through user GPIO
+  (see `examples/mpu6050`).
 
+- `examples/mpu6050`: read an MPU-6050 (GY-521) on header J39 over I2C. The
+  design is an open-drain I2C sequencer on the user GPIO ports (optional
+  `gpio_i` / `gpio_o` / `gpio_oe`); the host composes the transactions. It
+  needs a build image with user GPIO (mrg-sandbox #43).
 - `App.abort()` cuts short a `read`/`write` blocked waiting for the board's
   reply: call it from another thread (a watchdog timer, say) and the blocked
   call raises `mrg.cloud.CallAborted`, a `ConnectionError`, at once. It is
@@ -57,8 +61,41 @@
   cloud allows 90). `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT`
   and `App(..., build_timeout=SECONDS)` set one; a build that hits it says so
   and names these options.
+- A local build's upload now carries what the web dashboard shows for it:
+  the design file's name, command line and project (as a cloud build
+  sends), the build's start time, the end of its `build.log` and its list of
+  source files. They go as extra form fields, so an older server ignores
+  them.
 
 ### Changed
+
+- `mrg run` builds the bitstream locally by default. `App(local=None)` (the
+  new default) means auto: build on this machine when Docker answers,
+  otherwise build in the cloud and print one line saying why (Docker not
+  found or not running, or the build image can't be pulled) and how to build
+  locally. Auto's check is one
+  `docker info` with a timeout: no image pull, no prompt, so callers without
+  Docker (services, CI) keep building in the cloud. `--local` /
+  `local=True` still force a local build (or fail); the new `--cloud` /
+  `local=False` force a cloud build without checking Docker. `$MRG_BUILD`
+  (`local`, `cloud` or `auto`) sets the default; the flag or argument wins
+  over it. The first auto-chosen local build says it is downloading the build
+  image before the pull progress, and a local build warns when Docker has
+  under 4 GB of memory, naming the Docker Desktop setting. Set
+  `MRG_BUILD=cloud` to keep the previous behaviour.
+- Local builds take multi-file designs (`sources`, `include_dir`, discovered
+  imports/instances/includes): `mrg run --local` builds the same source
+  bundle a cloud build uploads (kept as `project.zip` in the build folder), so
+  files outside the design's folder work too. Before, `--local` refused
+  `sources`/`include_dir`. An image whose pipeline can't build bundles (a custom
+  `$MRG_LOCAL_BUILD_IMAGE`) is caught before the build: auto mode builds in
+  the cloud with a one-line note, `--local` fails. Selection, limits and
+  errors (missing source, oversized bundle, escaping dependency) are the
+  cloud's own, since both run `source_bundle`. (#49)
+- Local builds no longer mount the design's folder: the container sees only
+  the design file (read-only) or the source bundle. `manifest.json` lists
+  the files the build used with their sha256 under `sources` (kept on disk,
+  not uploaded: the server's manifest schema has no such field).
 
 - Ctrl-C while waiting for a cloud build now says what happened to the job:
   "cancelled build <id> on the server", or, if the cancel request fails,

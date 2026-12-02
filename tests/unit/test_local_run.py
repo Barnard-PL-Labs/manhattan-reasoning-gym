@@ -124,6 +124,56 @@ def test_reserve_maps_server_error_codes(monkeypatch):
     assert info.value.status == 402 and info.value.code == "build_in_flight"
 
 
+def test_upload_bitstream_sends_dashboard_fields_and_the_log_tail(
+    monkeypatch, tmp_path
+):
+    bit = tmp_path / "design.bit"
+    bit.write_bytes(BIT)
+    log = tmp_path / "build.log"
+    log.write_bytes(b"x" * (_client.BUILD_LOG_UPLOAD_BYTES + 10) + b"THE END\n")
+    seen = {}
+
+    def fake_put(url, headers, files, data, timeout):
+        seen["data"] = data
+        seen["log"] = files["build_log"][1]
+        return _Resp(202, {"job_id": "j1", "status": "queued"})
+
+    monkeypatch.setattr(_client.requests, "put", fake_put)
+    _client.upload_bitstream(
+        "j1", bit, {}, "key", "https://api.example",
+        filename="/home/u/proj/design.v", command="mrg run app.py",
+        project="gcd_crc", build_started_at="2026-12-01T10:00:00Z",
+        build_log=log, sources=[{"path": "design.v", "sha256": "a" * 64}],
+    )
+    assert json.loads(seen["data"]["sources"]) == [
+        {"path": "design.v", "sha256": "a" * 64}
+    ]
+    assert seen["data"]["filename"] == "design.v"
+    assert seen["data"]["command"] == "mrg run app.py"
+    assert seen["data"]["project"] == "gcd_crc"
+    assert seen["data"]["build_started_at"] == "2026-12-01T10:00:00Z"
+    # The manifest itself never carries them: the server refuses unknown keys.
+    assert json.loads(seen["data"]["manifest"]) == {}
+    assert len(seen["log"]) == _client.BUILD_LOG_UPLOAD_BYTES
+    assert seen["log"].endswith(b"THE END\n")
+
+
+def test_upload_bitstream_without_a_log_file_still_uploads(monkeypatch, tmp_path):
+    bit = tmp_path / "design.bit"
+    bit.write_bytes(BIT)
+    seen = {}
+
+    def fake_put(url, headers, files, data, timeout):
+        seen.update(files=set(files), data=set(data))
+        return _Resp(202, {"job_id": "j1", "status": "queued"})
+
+    monkeypatch.setattr(_client.requests, "put", fake_put)
+    _client.upload_bitstream(
+        "j1", bit, {}, "key", "https://api.example", build_log=tmp_path / "nope.log"
+    )
+    assert seen == {"files": {"file"}, "data": {"manifest"}}
+
+
 def test_upload_bitstream_sends_file_and_manifest(monkeypatch, tmp_path):
     bit = tmp_path / "design.bit"
     bit.write_bytes(BIT)
@@ -209,11 +259,25 @@ def test_build_bitstream_bakes_slot_and_writes_manifest(monkeypatch, tmp_path):
         "built_at": built.manifest["built_at"],
         "source_revision": "a1b2c3d",
     }
+    # The start time travels beside the manifest, never in it.
+    assert built.started_at and built.started_at <= built.manifest["built_at"]
+    # On disk the manifest also lists the source; the upload manifest doesn't
+    # (the server refuses fields it doesn't know).
     on_disk = json.loads((tmp_path / "out" / "manifest.json").read_text())
-    assert on_disk == built.manifest
+    sha = hashlib.sha256(b"# design\n").hexdigest()
+    assert on_disk == {
+        **built.manifest, "sources": [{"path": "design.py", "sha256": sha}],
+    }
+    assert "sources" not in built.manifest
     run = next(c for c in calls if c[:2] == ["docker", "run"])
     assert "--network=none" in run and "sha256:img" in run
     assert run[-5:] == ["/design/design.py", "4", "60000000", "", ""]
+    # Only the design file is mounted, read-only: not its folder.
+    mounts = [run[i + 1] for i, part in enumerate(run) if part == "-v"]
+    assert mounts == [
+        f"{design.resolve()}:/design/design.py:ro",
+        f"{(tmp_path / 'out').resolve()}:/output",
+    ]
 
 
 def test_build_bitstream_defaults_to_50mhz(monkeypatch, tmp_path):
@@ -565,6 +629,7 @@ def _wire(
 ):
     reservation = OLD_RESERVATION if reservation is None else reservation
     reserve_excs = list(reserve_excs)
+    uploads = getattr(events, "uploads", [])
 
     def reserve(api_key, api_url, flash_identity=False):
         events.append(("reserve", flash_identity))
@@ -589,8 +654,9 @@ def _wire(
             tmp_path / "design.slot.bit", {"slot_id": slot_id}
         )
 
-    def upload(job_id, path, manifest, api_key, api_url):
+    def upload(job_id, path, manifest, api_key, api_url, **dashboard):
         events.append(("upload", job_id, manifest.get("slot_id"), Path(path).name))
+        uploads.append(dashboard)
         if upload_exc:
             raise upload_exc
         return {"status": "queued"}
@@ -665,6 +731,31 @@ def test_old_image_against_flash_time_server_says_to_use_the_public_image(
 
 
 # Flash-time-identity image (build first).
+
+
+class _Events(list):
+    """An event list that also collects the upload's dashboard fields."""
+
+    def __init__(self):
+        super().__init__()
+        self.uploads = []
+
+
+@pytest.mark.parametrize("placeholder", [None, PLACEHOLDER])
+def test_local_upload_carries_the_dashboard_fields(
+    monkeypatch, tmp_path, local_app, placeholder
+):
+    events = _Events()
+    _wire(monkeypatch, tmp_path, events, placeholder=placeholder,
+          reservation=None if placeholder is None else NEW_RESERVATION)
+    local_app._program()
+    (sent,) = events.uploads
+    assert sent["filename"] == "design.py"
+    assert sent["project"] == "t"
+    assert sent["command"]
+    assert sent["build_log"] == tmp_path / "build.log"
+    assert "build_started_at" in sent
+    assert "sources" in sent
 
 
 def test_build_first_then_upload_to_a_flash_time_server(
@@ -781,10 +872,96 @@ def test_build_first_does_not_retry_other_reserve_errors(
     assert events == [("build", None, "sha256:img"), ("reserve", True)]
 
 
-def test_local_rejects_multi_file_projects(local_app):
-    local_app.sources = ["rtl/a.v"]
-    with pytest.raises(ValueError, match="single design file"):
-        local_app._program()
+def _multi_file(tmp_path):
+    """examples/multi_file in miniature: a top, a child module, a header."""
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl" / "child.v").write_text(
+        '`include "values.vh"\nmodule child(); endmodule\n'
+    )
+    (tmp_path / "values.vh").write_text("`define V 1\n")
+    top = tmp_path / "top.v"
+    top.write_text("module top(); child u(); endmodule\n")
+    return top
+
+
+def test_build_bitstream_builds_a_bundle_from_out_dir(monkeypatch, tmp_path):
+    import zipfile
+
+    from manhattan_reasoning_gym._project import source_bundle
+
+    top = _multi_file(tmp_path)
+    calls = _fake_docker(monkeypatch)
+    out = tmp_path / "out"
+    bundle = source_bundle(top, single_file_raw=True)
+    _local_bitstream.build_bitstream(top, out_dir=out, image="sha256:img",
+                                     bundle=bundle)
+    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    assert run[-5] == "/output/project.zip"
+    names = zipfile.ZipFile(out / "project.zip").namelist()
+    assert sorted(names) == [
+        "mrg-project.json", "rtl/child.v", "top.v", "values.vh",
+    ]
+
+
+def test_local_multi_file_builds_the_cloud_bundle(monkeypatch, tmp_path):
+    top = _multi_file(tmp_path)
+    app = _app.App("t", design=str(top), api_key="key", local=True)
+    seen = {}
+    try:
+        monkeypatch.setattr(
+            _local_bitstream._docker, "resolve_build_platform",
+            lambda image, o: ("linux/amd64", None),
+        )
+        monkeypatch.setattr(_local_bitstream, "resolve_image", lambda **k: "sha256:i")
+        monkeypatch.setattr(_local_bitstream, "supports_bundles", lambda i, p: True)
+        monkeypatch.setattr(
+            _local_bitstream, "identity_placeholder", lambda i, p: PLACEHOLDER
+        )
+        monkeypatch.setattr(
+            _app.App, "_program_local_build_first",
+            lambda self, image, ph: seen.update(bundle=self._bundle),
+        )
+        assert app._program_local() is True
+    finally:
+        _app._registry.remove(app)
+    assert seen["bundle"][:2] == b"PK"
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_image_without_bundle_support(monkeypatch, tmp_path, capsys, auto):
+    top = _multi_file(tmp_path)
+    app = _app.App("t", design=str(top), api_key="key", local=True)
+    try:
+        monkeypatch.setattr(
+            _local_bitstream._docker, "resolve_build_platform",
+            lambda image, o: ("linux/amd64", None),
+        )
+        monkeypatch.setattr(
+            _local_bitstream._docker, "image_present", lambda i, p: True
+        )
+        monkeypatch.setattr(_local_bitstream, "resolve_image", lambda **k: "sha256:i")
+        monkeypatch.setattr(_local_bitstream, "supports_bundles", lambda i, p: False)
+        if auto:
+            assert app._program_local(auto=True) is False
+            assert "building in the cloud" in capsys.readouterr().out
+        else:
+            with pytest.raises(_local_bitstream.LocalBuildError, match="multi-file"):
+                app._program_local()
+    finally:
+        _app._registry.remove(app)
+
+
+def test_supports_bundles_asks_the_image(monkeypatch):
+    seen = []
+
+    def run(cmd, capture_output=True, text=True):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0 if "new" in cmd else 1, "", "")
+
+    monkeypatch.setattr(_local_bitstream.subprocess, "run", run)
+    assert _local_bitstream.supports_bundles("new", "linux/amd64")
+    assert not _local_bitstream.supports_bundles("old", "linux/amd64")
+    assert "unpack_project" in seen[0][-1] and "--network=none" in seen[0]
 
 
 def test_build_with_the_counter_asks_the_pipeline_and_records_the_clock(

@@ -124,6 +124,56 @@ def test_reserve_maps_server_error_codes(monkeypatch):
     assert info.value.status == 402 and info.value.code == "build_in_flight"
 
 
+def test_upload_bitstream_sends_dashboard_fields_and_the_log_tail(
+    monkeypatch, tmp_path
+):
+    bit = tmp_path / "design.bit"
+    bit.write_bytes(BIT)
+    log = tmp_path / "build.log"
+    log.write_bytes(b"x" * (_client.BUILD_LOG_UPLOAD_BYTES + 10) + b"THE END\n")
+    seen = {}
+
+    def fake_put(url, headers, files, data, timeout):
+        seen["data"] = data
+        seen["log"] = files["build_log"][1]
+        return _Resp(202, {"job_id": "j1", "status": "queued"})
+
+    monkeypatch.setattr(_client.requests, "put", fake_put)
+    _client.upload_bitstream(
+        "j1", bit, {}, "key", "https://api.example",
+        filename="/home/u/proj/design.v", command="mrg run app.py",
+        project="gcd_crc", build_started_at="2026-12-01T10:00:00Z",
+        build_log=log, sources=[{"path": "design.v", "sha256": "a" * 64}],
+    )
+    assert json.loads(seen["data"]["sources"]) == [
+        {"path": "design.v", "sha256": "a" * 64}
+    ]
+    assert seen["data"]["filename"] == "design.v"
+    assert seen["data"]["command"] == "mrg run app.py"
+    assert seen["data"]["project"] == "gcd_crc"
+    assert seen["data"]["build_started_at"] == "2026-12-01T10:00:00Z"
+    # The manifest itself never carries them: the server refuses unknown keys.
+    assert json.loads(seen["data"]["manifest"]) == {}
+    assert len(seen["log"]) == _client.BUILD_LOG_UPLOAD_BYTES
+    assert seen["log"].endswith(b"THE END\n")
+
+
+def test_upload_bitstream_without_a_log_file_still_uploads(monkeypatch, tmp_path):
+    bit = tmp_path / "design.bit"
+    bit.write_bytes(BIT)
+    seen = {}
+
+    def fake_put(url, headers, files, data, timeout):
+        seen.update(files=set(files), data=set(data))
+        return _Resp(202, {"job_id": "j1", "status": "queued"})
+
+    monkeypatch.setattr(_client.requests, "put", fake_put)
+    _client.upload_bitstream(
+        "j1", bit, {}, "key", "https://api.example", build_log=tmp_path / "nope.log"
+    )
+    assert seen == {"files": {"file"}, "data": {"manifest"}}
+
+
 def test_upload_bitstream_sends_file_and_manifest(monkeypatch, tmp_path):
     bit = tmp_path / "design.bit"
     bit.write_bytes(BIT)
@@ -209,6 +259,8 @@ def test_build_bitstream_bakes_slot_and_writes_manifest(monkeypatch, tmp_path):
         "built_at": built.manifest["built_at"],
         "source_revision": "a1b2c3d",
     }
+    # The start time travels beside the manifest, never in it.
+    assert built.started_at and built.started_at <= built.manifest["built_at"]
     # On disk the manifest also lists the source; the upload manifest doesn't
     # (the server refuses fields it doesn't know).
     on_disk = json.loads((tmp_path / "out" / "manifest.json").read_text())
@@ -577,6 +629,7 @@ def _wire(
 ):
     reservation = OLD_RESERVATION if reservation is None else reservation
     reserve_excs = list(reserve_excs)
+    uploads = getattr(events, "uploads", [])
 
     def reserve(api_key, api_url, flash_identity=False):
         events.append(("reserve", flash_identity))
@@ -601,8 +654,9 @@ def _wire(
             tmp_path / "design.slot.bit", {"slot_id": slot_id}
         )
 
-    def upload(job_id, path, manifest, api_key, api_url):
+    def upload(job_id, path, manifest, api_key, api_url, **dashboard):
         events.append(("upload", job_id, manifest.get("slot_id"), Path(path).name))
+        uploads.append(dashboard)
         if upload_exc:
             raise upload_exc
         return {"status": "queued"}
@@ -677,6 +731,31 @@ def test_old_image_against_flash_time_server_says_to_use_the_public_image(
 
 
 # Flash-time-identity image (build first).
+
+
+class _Events(list):
+    """An event list that also collects the upload's dashboard fields."""
+
+    def __init__(self):
+        super().__init__()
+        self.uploads = []
+
+
+@pytest.mark.parametrize("placeholder", [None, PLACEHOLDER])
+def test_local_upload_carries_the_dashboard_fields(
+    monkeypatch, tmp_path, local_app, placeholder
+):
+    events = _Events()
+    _wire(monkeypatch, tmp_path, events, placeholder=placeholder,
+          reservation=None if placeholder is None else NEW_RESERVATION)
+    local_app._program()
+    (sent,) = events.uploads
+    assert sent["filename"] == "design.py"
+    assert sent["project"] == "t"
+    assert sent["command"]
+    assert sent["build_log"] == tmp_path / "build.log"
+    assert "build_started_at" in sent
+    assert "sources" in sent
 
 
 def test_build_first_then_upload_to_a_flash_time_server(

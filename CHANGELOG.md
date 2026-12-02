@@ -50,6 +50,11 @@
   cloud allows 90). `mrg run --local --build-timeout SECONDS`, `$MRG_BUILD_TIMEOUT`
   and `App(..., build_timeout=SECONDS)` set one; a build that hits it says so
   and names these options.
+- A local build's upload now carries what the web dashboard shows for it:
+  the design file's name, command line and project (as a cloud build
+  sends), the build's start time, the end of its `build.log` and its list of
+  source files. They go as extra form fields, so an older server ignores
+  them.
 
 ### Changed
 

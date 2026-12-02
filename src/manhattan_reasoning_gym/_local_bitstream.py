@@ -226,6 +226,13 @@ class LocalBitstream:
     #: source bundle. Written to ``manifest.json`` on disk, but not part of
     #: the upload ``manifest``: the server refuses fields it doesn't know.
     sources: list = field(default_factory=list)
+    #: When the build started (ISO 8601 UTC, like ``built_at``). Sent with the
+    #: upload for the dashboard's build time, not in the manifest (see above).
+    started_at: str | None = None
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _image() -> str:
@@ -516,7 +523,7 @@ def patch_identity(
     )
     return LocalBitstream(
         path=patched, manifest=manifest, summary=built.summary,
-        sources=built.sources,
+        sources=built.sources, started_at=built.started_at,
     )
 
 
@@ -621,6 +628,7 @@ def build_bitstream(
         str(clk), str(timing_target_mhz or ""), top or "",
         *(["1"] if solve_cycle_counter else []),
     ]
+    started_at = _utc_now()
     proc = subprocess.run(cmd, capture_output=True, text=True)
     bit = out_dir / "design.bit"
     summary = build_summary(out_dir, platform)
@@ -649,7 +657,7 @@ def build_bitstream(
         bitstream_sha256=hashlib.sha256(bit.read_bytes()).hexdigest(),
         image_digest=digest,
         sys_clk_freq=clk,
-        built_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        built_at=_utc_now(),
     )
     if (rev := _source_revision(design.parent)) is not None:
         manifest["source_revision"] = rev
@@ -663,7 +671,8 @@ def build_bitstream(
         manifest["solve_cycle_counter"] = reported.get("solve_cycle_counter") is True
     (out_dir / "manifest.json").write_text(_manifest_text(manifest, sources))
     return LocalBitstream(
-        path=bit, manifest=manifest, summary=summary, sources=sources
+        path=bit, manifest=manifest, summary=summary, sources=sources,
+        started_at=started_at,
     )
 
 

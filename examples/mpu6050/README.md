@@ -42,7 +42,9 @@ J39 pin, whatever the host sends.
 ## Run
 
 ```sh
+# Optional: check the design in simulation first (no board needed)
 pytest examples/mpu6050
+# Run on real hardware: the board with the MPU-6050 on J39
 mrg run examples/mpu6050/client_sdk.py
 ```
 

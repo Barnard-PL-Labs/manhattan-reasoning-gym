@@ -4,6 +4,10 @@
 
 ### Added
 
+- `examples/mpu6050`: read an MPU-6050 (GY-521) on header J39 over I2C. The
+  design is an open-drain I2C sequencer on the user GPIO ports (optional
+  `gpio_i` / `gpio_o` / `gpio_oe`); the host composes the transactions. It
+  needs a build image with user GPIO (mrg-sandbox `feat/user-gpio`).
 - `App.abort()` cuts short a `read`/`write` blocked waiting for the board's
   reply: call it from another thread (a watchdog timer, say) and the blocked
   call raises `mrg.cloud.CallAborted`, a `ConnectionError`, at once. It is

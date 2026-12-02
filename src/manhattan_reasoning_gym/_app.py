@@ -531,9 +531,7 @@ class App:
                     platform=self._platform,
                 )
             self._print_build_output(built)
-            _client.upload_bitstream(
-                job_id, built.path, built.manifest, self.api_key, self.api_url
-            )
+            self._upload(job_id, built)
         except BaseException:
             _cancel_quietly(job_id, self.api_key, self.api_url)
             raise
@@ -564,9 +562,7 @@ class App:
             built = self._local_build(out_dir, image, slot_id)
             self._print_build_output(built)
             try:
-                _client.upload_bitstream(
-                    job_id, built.path, built.manifest, self.api_key, self.api_url
-                )
+                self._upload(job_id, built)
             except _client.LocalBuildAPIError as exc:
                 if exc.code == "reservation_expired":
                     raise _client.LocalBuildAPIError(
@@ -580,6 +576,19 @@ class App:
             _cancel_quietly(job_id, self.api_key, self.api_url)
             raise
         self._wait_for_board(job_id)
+
+    def _upload(self, job_id: str, built) -> None:
+        """Upload a local build, with what the dashboard shows for it: the
+        design's name, command line and project (as ``_program`` sends with
+        a cloud build), the build's start time and its ``build.log``."""
+        _client.upload_bitstream(
+            job_id, built.path, built.manifest, self.api_key, self.api_url,
+            filename=Path(self.design).name,
+            command=_command_line(),
+            project=self.name,
+            build_started_at=built.started_at,
+            build_log=built.path.parent / "build.log",
+        )
 
     def _wait_for_board(self, job_id: str) -> None:
         """Block until ``job_id`` is flashed onto a board; keep its session.

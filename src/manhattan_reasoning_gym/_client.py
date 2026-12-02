@@ -266,16 +266,64 @@ def reserve_local_build(
     return resp.json()
 
 
+#: How much of the end of ``build.log`` an upload sends (the server keeps the
+#: same amount): the timing summary and any error are at the end.
+BUILD_LOG_UPLOAD_BYTES = 256 * 1024
+
+
+def _log_tail(path) -> bytes | None:
+    """The last ``BUILD_LOG_UPLOAD_BYTES`` of a log file, or None if unreadable."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - BUILD_LOG_UPLOAD_BYTES))
+            return f.read() or None
+    except OSError:
+        return None
+
+
 def upload_bitstream(
-    job_id: str, bitstream_path, manifest: dict, api_key: str, api_url: str
+    job_id: str,
+    bitstream_path,
+    manifest: dict,
+    api_key: str,
+    api_url: str,
+    *,
+    filename: str | None = None,
+    command: str | None = None,
+    project: str | None = None,
+    build_started_at: str | None = None,
+    build_log=None,
 ) -> dict:
-    """Upload a locally built ``.bit`` and its manifest; the server queues a flash."""
+    """Upload a locally built ``.bit`` and its manifest; the server queues a flash.
+
+    The keyword arguments are only for the web dashboard, like ``submit``'s
+    ``command``/``project``: the design file's name, the command line, the
+    project name, when the build started (ISO 8601, same clock as the
+    manifest's ``built_at``) and the path of ``build.log``, whose last
+    ``BUILD_LOG_UPLOAD_BYTES`` are sent. They go as extra form fields, never
+    in the manifest (the server refuses manifest fields it doesn't know); a
+    server from before them ignores them.
+    """
+    data = {"manifest": json.dumps(manifest)}
+    if filename:
+        data["filename"] = os.path.basename(str(filename))[:255]
+    if command:
+        data["command"] = command[:1000]
+    if project:
+        data["project"] = project[:100]
+    if build_started_at:
+        data["build_started_at"] = build_started_at
+    log = _log_tail(build_log) if build_log else None
     with open(bitstream_path, "rb") as f:
+        files = {"file": (os.path.basename(str(bitstream_path)), f)}
+        if log:
+            files["build_log"] = ("build.log", log, "text/plain")
         resp = requests.put(
             f"{api_url}/jobs/{job_id}/bitstream",
             headers={"X-API-Key": api_key},
-            files={"file": (os.path.basename(str(bitstream_path)), f)},
-            data={"manifest": json.dumps(manifest)},
+            files=files,
+            data=data,
             timeout=_UPLOAD_TIMEOUT,
         )
     _raise_api_error(resp)

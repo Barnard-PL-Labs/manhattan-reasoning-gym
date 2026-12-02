@@ -103,7 +103,8 @@ def test_mrg_run_reports_a_quota_refusal_after_a_build(monkeypatch):
         f"error: {QUOTA_MESSAGE} (429 board_quota_exceeded)\n"
         "  see 'mrg status'; 'mrg reset --session ID' releases a board, "
         "'mrg cancel JOB' cancels a build\n"
-        f"  the bitstream was built and is kept at {bit}"
+        f"  the bitstream was built and is kept at {bit}; run the same "
+        "command again to flash it (an unchanged design isn't rebuilt)"
     )
 
 

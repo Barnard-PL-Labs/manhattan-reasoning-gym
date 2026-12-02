@@ -178,6 +178,9 @@ class App:
     ``local=False`` (or ``mrg run --cloud``, ``$MRG_BUILD=cloud``).
     ``local=True`` always builds here (or fails with the underlying error);
     ``$MRG_BUILD`` (``local``/``cloud``/``auto``) sets the default.
+    A local build reuses the previous one in ``local_build_dir()`` when its
+    inputs (sources, image, platform, clock, ...) are unchanged;
+    ``rebuild=True`` (``mrg run --rebuild``, ``$MRG_REBUILD=1``) always builds.
 
     ``read()``/``write()`` go over one WebSocket, opened on the first call and
     kept open for the whole session (the server closes it when the session
@@ -226,6 +229,7 @@ class App:
         build_timeout: int | None = None,
         build_platform: str | None = None,
         peripherals: list[str] | None = None,
+        rebuild: bool | None = None,
     ) -> None:
         self.name = name
         # Board peripherals the design needs, by name ('mrg peripherals'
@@ -258,6 +262,16 @@ class App:
                 "MRG_SOLVE_CYCLE_COUNTER", ""
             ).strip().lower() in ("1", "true", "yes", "on")
         self.solve_cycle_counter = solve_cycle_counter
+        # A local build reuses the previous build in local_build_dir() when
+        # nothing that decides the bitstream changed (same sources, image,
+        # platform, clock, ...; see _local_bitstream.build_inputs). True
+        # always builds again. Falls back to $MRG_REBUILD; `mrg run
+        # --rebuild` sets it.
+        if rebuild is None:
+            rebuild = os.environ.get("MRG_REBUILD", "").strip().lower() in (
+                "1", "true", "yes", "on"
+            )
+        self.rebuild = rebuild
         # The achieved clock (Hz) of the bitstream on the board -- what the PLL
         # really produces, which can be up to ~1% from sys_clk_freq. Set once
         # the build is flashed (None if the server didn't report one) and
@@ -530,11 +544,40 @@ class App:
         ``./build/<name>/`` in the current directory. Each build replaces the
         previous build's files there (``design.bit``, ``manifest.json``,
         ``build.log``, ``litex.log``, ...) and leaves anything else alone.
+        A build whose inputs match the previous one's reuses it instead
+        (unless ``rebuild``).
         """
         chosen = self.build_dir or os.environ.get("MRG_BUILD_DIR")
         if chosen:
             return Path(chosen).expanduser().resolve()
         return (Path.cwd() / "build" / _dir_name(self.name)).resolve()
+
+    def _reusable_build(self, out_dir: Path, image: str, slot_id: int | None):
+        """The previous build in ``out_dir`` if it is this build's exact
+        inputs (and ``rebuild`` is off), announced; else None."""
+        from . import _local_bitstream
+
+        if self.rebuild:
+            return None
+        built = _local_bitstream.find_reusable(
+            self.design,
+            out_dir=out_dir,
+            image=image,
+            slot_id=slot_id,
+            sys_clk_freq=self.sys_clk_freq,
+            timing_target_mhz=self.timing_target_mhz,
+            top=self.top,
+            solve_cycle_counter=self.solve_cycle_counter,
+            platform=self._platform,
+            bundle=self._bundle,
+        )
+        if built is not None:
+            print(
+                f"[{self.name}] design unchanged since the last build; reusing "
+                f"{_shown_path(built.path)} (use --rebuild to build again)",
+                flush=True,
+            )
+        return built
 
     def _local_build(self, out_dir: Path, image: str, slot_id: int | None):
         from . import _local_bitstream
@@ -568,12 +611,14 @@ class App:
         from . import _local_bitstream
 
         out_dir = self.local_build_dir()
-        print(
-            f"[{self.name}] building locally (no board reserved until the "
-            f"build finishes). Output: {out_dir}",
-            flush=True,
-        )
-        built = self._local_build(out_dir, image, None)
+        built = self._reusable_build(out_dir, image, None)
+        if built is None:
+            print(
+                f"[{self.name}] building locally (no board reserved until the "
+                f"build finishes). Output: {out_dir}",
+                flush=True,
+            )
+            built = self._local_build(out_dir, image, None)
         res = _reserve_after_build(
             self.name, self.api_key, self.api_url, built.path,
             **_peripheral_kwargs(self.peripherals),
@@ -621,11 +666,19 @@ class App:
             out_dir = self.local_build_dir()
             print(
                 f"[{self.name}] reserved build slot {slot_id} "
-                f"(IP {res['ip']}); building locally, upload due by "
-                f"{res['expires_at']}. Output: {out_dir}",
+                f"(IP {res['ip']})",
                 flush=True,
             )
-            built = self._local_build(out_dir, image, slot_id)
+            # This image bakes the slot into the bitstream, so only a
+            # previous build for this same slot can be reused.
+            built = self._reusable_build(out_dir, image, slot_id)
+            if built is None:
+                print(
+                    f"[{self.name}] building locally, upload due by "
+                    f"{res['expires_at']}. Output: {out_dir}",
+                    flush=True,
+                )
+                built = self._local_build(out_dir, image, slot_id)
             self._print_build_output(built)
             try:
                 self._upload(job_id, built)
@@ -875,6 +928,15 @@ class App:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+
+
+def _shown_path(path: Path) -> str:
+    """``path`` relative to the current directory when it is under it
+    (``build/<name>/design.bit``), else absolute."""
+    try:
+        return str(path.relative_to(Path.cwd().resolve()))
+    except ValueError:
+        return str(path)
 
 
 def _dir_name(name: str) -> str:

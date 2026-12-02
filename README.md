@@ -366,6 +366,22 @@ identity ROM):
    summary (target part, Fmax per clock, resource use, stage times). Choose
    another folder with `mrg run --local --build-dir DIR`, `$MRG_BUILD_DIR`, or
    `App(..., build_dir=DIR)`. Add `build/` to your `.gitignore`.
+
+   If nothing that decides the bitstream changed since the last successful
+   build in that folder, it is reused instead of built again, and the run
+   says so: `[name] design unchanged since the last build; reusing
+   build/<name>/design.bit (use --rebuild to build again)`. "Nothing changed"
+   means the same source files with the same contents (the design file, or
+   every file in the multi-file bundle), the same build image digest, Docker
+   platform, `sys_clk_freq`, timing target, top module and solve-cycle
+   counter setting, and the same SDK build script. A successful build records
+   these as a key in `build-cache.json`; a failed or interrupted build leaves
+   none. The bitstream's sha256 must still match `manifest.json`, or it is
+   built again. A reused build uploads the same bitstream and manifest as
+   when it was built. So when the server refuses the job after a build (for
+   example `429 board_quota_exceeded`), running the same command again later
+   flashes the saved bitstream in seconds. `mrg run --rebuild`,
+   `App(..., rebuild=True)` or `$MRG_REBUILD=1` always builds.
 2. Creates the job (`POST /builds/local`), retrying for up to 10 minutes while
    the server answers `503 no_build_capacity` or `402 build_in_flight`.
 3. Uploads the bitstream and manifest (`PUT /jobs/{job_id}/bitstream`). The
@@ -379,7 +395,9 @@ uploads `design.slot<N>.bit` (with `manifest.slot<N>.json`; `design.bit` and
 `manifest.json` stay as built). With an older build image that has no identity
 ROM, the SDK falls back to the old order: reserve a slot, build for it, upload
 before the deadline (30 min by default; past it the upload gets `410` and you
-run `mrg run --local` again).
+run `mrg run --local` again). The slot is baked into such a bitstream, so it
+is reused only for a reservation of the same slot. With a slot written in
+after the build, the reused `design.bit` gets that slot's identity again.
 
 In Python, `mrg.cloud.App(...)` builds the same way (auto by default);
 `local=True` forces a local build. Notes:
@@ -464,6 +482,7 @@ the variable.
 | `MRG_SANDBOX_IMAGE` | Image `mrg synth`/`mrg pnr` run in | the pinned `mrg-sandbox@sha256:63d94415…` |
 | `MRG_BUILD_DIR` | Output folder for `mrg run --local` (`App(build_dir=...)`, `--build-dir`) | `./build/<app name>/` |
 | `MRG_BUILD_TIMEOUT` | Seconds the gateware stage of a local build may take (`App(build_timeout=...)`, `--build-timeout`) | no limit |
+| `MRG_REBUILD` | `1` always builds locally, even when the last build in the build folder has the same inputs (`App(rebuild=...)`, `--rebuild`) | off: reuse it |
 | `MRG_BUILD_MAX_MEMORY_MB` | Place-and-route memory ceiling of a local build, in MB | 26624 (the cloud's), capped at Docker's memory |
 | `MRG_WORKSPACE` | Folder a sandboxed agent shares with the trusted broker (`mrg.Sandbox`, `promote(workspace=...)`) | `/work` |
 
@@ -478,7 +497,7 @@ mrg pnr   <design.py> [--sys-clk-mhz N] [--timing-target-mhz N] [--target-mhz N]
                                             # local full-SoC place & route
 mrg run   <file.py> [--no-program] [--session ID]  # reconnect to your session, no rebuild
 mrg run   <file.py> [--local | --cloud] [--build-dir DIR] [--build-timeout SECONDS]
-                    [--platform linux/amd64|linux/arm64]
+                    [--platform linux/amd64|linux/arm64] [--rebuild]
                                             # build here (needs Docker; without it, stops
                                             # and says how to fix it); --cloud builds in the cloud
 mrg run   <file.py> --solve-cycle-counter    # SoC answers words 10-11 with the FPSAT cycle counter

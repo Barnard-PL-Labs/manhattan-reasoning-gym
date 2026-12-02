@@ -37,6 +37,11 @@ Local builds have no time limit by default, and the place-and-route memory
 ceiling follows the cloud's (capped at what Docker has); see
 ``build_bitstream``.
 
+A successful build records what decided its bitstream (sources, image
+digest, platform, settings, build script) as a key in ``build-cache.json``;
+``find_reusable`` (or ``build_bitstream(reuse=True)``) returns that build
+again instead of rebuilding when the key matches.
+
 Every build targets the boards' part, ``LFE5UM5G-85F-8BG381`` (ECP5-5G, speed
 grade 8; see ``_report.FPGA_PART``), and the build summary says so. The caller
 picks ``out_dir``; ``App`` uses ``./build/<app name>/`` by default.
@@ -229,6 +234,9 @@ class LocalBitstream:
     #: When the build started (ISO 8601 UTC, like ``built_at``). Sent with the
     #: upload for the dashboard's build time, not in the manifest (see above).
     started_at: str | None = None
+    #: True when this is a previous build of the same inputs, found in
+    #: ``out_dir`` (``find_reusable``) instead of built now.
+    reused: bool = False
 
 
 def _utc_now() -> str:
@@ -544,8 +552,14 @@ def build_bitstream(
     platform: str | None = None,
     max_memory_mb: int | None = None,
     bundle: bytes | None = None,
+    reuse: bool = False,
 ) -> LocalBitstream:
     """Build ``design`` into ``out_dir``.
+
+    ``reuse=True``: if ``out_dir`` holds a finished build of exactly these
+    inputs (``find_reusable``), return it (``reused`` set) without running
+    the build. Every successful build records its inputs for that, whatever
+    ``reuse`` is.
 
     ``bundle`` is a multi-file design's source bundle
     (``_project.source_bundle``, the zip a cloud build uploads). It is written
@@ -592,11 +606,20 @@ def build_bitstream(
     if not design.exists():
         raise FileNotFoundError(f"design not found: {design}")
     out_dir = Path(out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    clear_outputs(out_dir)
     platform = _docker.build_platform(platform)
     digest = image or _image_digest(_image(), platform=platform)
     clk = sys_clk_freq or DEFAULT_SYS_CLK_FREQ
+    key = cache_key(build_inputs(
+        design, bundle=bundle, slot_id=slot_id, sys_clk_freq=clk,
+        timing_target_mhz=timing_target_mhz, top=top, image=digest,
+        solve_cycle_counter=solve_cycle_counter, platform=platform,
+    ))
+    if reuse and (previous := _reusable(out_dir, key, platform)) is not None:
+        return previous
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Removes the previous build's cache record first: an interrupted or
+    # failed build below leaves nothing that could be reused.
+    clear_outputs(out_dir)
     if build_timeout is not None and build_timeout < 0:
         raise ValueError(f"build_timeout must not be negative, got {build_timeout}")
     timeout = min(int(build_timeout or NO_BUILD_TIMEOUT), NO_BUILD_TIMEOUT)
@@ -670,10 +693,190 @@ def build_bitstream(
             manifest["design_clock_hz"] = float(hz)
         manifest["solve_cycle_counter"] = reported.get("solve_cycle_counter") is True
     (out_dir / "manifest.json").write_text(_manifest_text(manifest, sources))
+    _write_cache_record(out_dir, key, manifest["bitstream_sha256"], started_at)
     return LocalBitstream(
         path=bit, manifest=manifest, summary=summary, sources=sources,
         started_at=started_at,
     )
+
+
+# -- reusing a previous build ------------------------------------------------------
+
+#: The record of a finished build's inputs, in ``out_dir``. Written last, only
+#: after a successful build; ``clear_outputs`` deletes it first.
+CACHE_NAME = "build-cache.json"
+#: Part of every cache key. Bump it when a change to this SDK changes the
+#: bitstream a build makes in a way the key's other inputs don't capture (the
+#: in-container scripts, ``_BUILD_SCRIPT`` and ``_LAUNCH``, are hashed in
+#: already), or changes what a reused build must provide.
+CACHE_VERSION = 1
+
+
+def _script_version() -> str:
+    return _sha256((_LAUNCH + "\0" + _BUILD_SCRIPT).encode())
+
+
+def bundle_members(bundle: bytes) -> list[dict]:
+    """Every file in a source bundle with its sha256, ``mrg-project.json``
+    (entrypoint, Verilog sources) included, sorted by path. Unlike the zip's
+    own bytes, this doesn't change with file times."""
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+        return sorted(
+            (
+                {"path": info.filename, "sha256": _sha256(archive.read(info))}
+                for info in archive.infolist()
+            ),
+            key=lambda entry: entry["path"],
+        )
+
+
+def build_inputs(
+    design: str | Path,
+    *,
+    bundle: bytes | None = None,
+    slot_id: int | None = None,
+    sys_clk_freq: int | None = None,
+    timing_target_mhz: float | None = None,
+    top: str | None = None,
+    image: str,
+    solve_cycle_counter: bool = False,
+    platform: str,
+) -> dict:
+    """Everything that decides the bitstream ``build_bitstream`` makes.
+
+    The sources (the single design file, or every file in the bundle,
+    ``mrg-project.json`` included, by sha256), the image digest (its
+    toolchain, pipeline and identity placeholder), the Docker platform, the
+    build slot (None for a flash-time-identity build, which fits every board),
+    the clock, timing target, top module and solve-cycle counter, the
+    in-container build script and ``CACHE_VERSION``. Not the gateware time
+    limit or memory ceiling, which decide only whether a build finishes, nor
+    peripherals, which only pick the board.
+    """
+    if bundle is not None:
+        sources = {"bundle": bundle_members(bundle)}
+    else:
+        path = Path(design)
+        sources = {"file": {"path": path.name, "sha256": _sha256(path.read_bytes())}}
+    return {
+        "cache_version": CACHE_VERSION,
+        "build_script": _script_version(),
+        **sources,
+        "image_digest": image,
+        "platform": platform,
+        "slot_id": slot_id,
+        "sys_clk_freq": int(sys_clk_freq or DEFAULT_SYS_CLK_FREQ),
+        "timing_target_mhz": float(timing_target_mhz) if timing_target_mhz else None,
+        "top": top or None,
+        "solve_cycle_counter": bool(solve_cycle_counter),
+    }
+
+
+def cache_key(inputs: dict) -> str:
+    """sha256 of ``inputs`` (``build_inputs``) as canonical JSON."""
+    text = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
+    return _sha256(text.encode())
+
+
+def _write_cache_record(
+    out_dir: Path, key: str, bitstream_sha256: str, started_at: str
+) -> None:
+    record = {
+        "cache_version": CACHE_VERSION,
+        "key": key,
+        "bitstream_sha256": bitstream_sha256,
+        "started_at": started_at,
+    }
+    log = out_dir / "build.log"
+    if log.exists():
+        # A slot patch appends to build.log; a reuse trims that off again.
+        record["build_log_bytes"] = log.stat().st_size
+    tmp = out_dir / (CACHE_NAME + ".tmp")
+    tmp.write_text(json.dumps(record, indent=2) + "\n")
+    tmp.replace(out_dir / CACHE_NAME)
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _reusable(out_dir: Path, key: str, platform: str) -> LocalBitstream | None:
+    """The finished build in ``out_dir`` if its inputs had cache key ``key``
+    and its files are intact; else None (then build as usual)."""
+    record = _read_json(out_dir / CACHE_NAME)
+    if (
+        record is None
+        or record.get("cache_version") != CACHE_VERSION
+        or record.get("key") != key
+    ):
+        return None
+    on_disk = _read_json(out_dir / "manifest.json")
+    if on_disk is None:
+        return None
+    bit = out_dir / "design.bit"
+    try:
+        actual = _sha256(bit.read_bytes())
+    except OSError:
+        return None
+    recorded = record.get("bitstream_sha256")
+    if not actual == recorded == on_disk.get("bitstream_sha256"):
+        return None
+    sources = on_disk.pop("sources", [])
+    manifest = on_disk
+    # What a slot patch of the last run left: the next one writes its own.
+    for pattern in ("design.slot*.bit", "manifest.slot*.json", "identity_*.hex"):
+        for path in out_dir.glob(pattern):
+            if path.is_file():
+                path.unlink()
+    log = out_dir / "build.log"
+    size = record.get("build_log_bytes")
+    if isinstance(size, int) and log.exists() and log.stat().st_size > size:
+        with open(log, "r+b") as f:
+            f.truncate(size)
+    return LocalBitstream(
+        path=bit, manifest=manifest, summary=build_summary(out_dir, platform),
+        sources=sources if isinstance(sources, list) else [],
+        started_at=record.get("started_at"), reused=True,
+    )
+
+
+def find_reusable(
+    design: str | Path,
+    *,
+    out_dir: str | Path,
+    image: str,
+    slot_id: int | None = None,
+    sys_clk_freq: int | None = None,
+    timing_target_mhz: float | None = None,
+    top: str | None = None,
+    solve_cycle_counter: bool = False,
+    platform: str | None = None,
+    bundle: bytes | None = None,
+) -> LocalBitstream | None:
+    """A finished build in ``out_dir`` that ``build_bitstream`` with these
+    arguments would make again, or None.
+
+    Its inputs (``build_inputs``) must match exactly, and ``design.bit``,
+    ``manifest.json`` and the cache record must be intact, with the
+    bitstream's sha256 the one recorded. The result carries the manifest,
+    sources and start time of that build, as uploaded after a fresh build.
+    It also removes a previous slot patch's files (``design.slot*.bit``, ...).
+    """
+    design = Path(design).resolve()
+    platform = _docker.build_platform(platform)
+    key = cache_key(build_inputs(
+        design, bundle=bundle, slot_id=slot_id, sys_clk_freq=sys_clk_freq,
+        timing_target_mhz=timing_target_mhz, top=top, image=image,
+        solve_cycle_counter=solve_cycle_counter, platform=platform,
+    ))
+    return _reusable(Path(out_dir).resolve(), key, platform)
 
 
 def _sha256(data: bytes) -> str:
@@ -707,6 +910,7 @@ def _manifest_text(manifest: dict, sources: list) -> str:
 #: What a build (and a slot patch) writes into ``out_dir``. Cleared before
 #: each build so a reused folder never mixes two builds' files.
 _OUTPUT_GLOBS = (
+    CACHE_NAME, CACHE_NAME + ".tmp",
     "design.bit", "design.slot*.bit", "manifest.json", "manifest.slot*.json",
     "build.log", "litex.log", "stage_timeline.jsonl", "result.json",
     "identity_placeholder.hex", "identity_*.hex", "project.zip",

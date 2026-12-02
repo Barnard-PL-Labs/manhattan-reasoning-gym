@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fake_containers import Containers
 
 from manhattan_reasoning_gym import _app, _client, _local_bitstream
 from manhattan_reasoning_gym._local_build import SandboxUnavailableError
@@ -214,24 +215,27 @@ def _fake_docker(
         calls.append(cmd)
         return subprocess.CompletedProcess(cmd, pull_rc, "pull denied", "")
 
-    def fake_run(cmd, capture_output=True, text=True):
+    def on_start(c):
+        out = c.output
+        if write_bit:
+            (out / "design.bit").write_bytes(BIT)
+        if result is not None:
+            (out / "result.json").write_text(json.dumps(result))
+        if litex_log is not None:
+            (out / "litex.log").write_text(litex_log)
+            (out / "stage_timeline.jsonl").write_text(TIMELINE)
+        return run_rc, "ok", "stage log"
+
+    containers = Containers(on_start)
+
+    def fake_run(cmd, capture_output=True, text=False, **kw):
         calls.append(cmd)
         if cmd[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0 if digest else 1, digest, "")
         if cmd[:2] == ["git", "-C"]:
             return subprocess.CompletedProcess(cmd, 0, "a1b2c3d\n", "")
-        if cmd[:2] == ["docker", "run"]:
-            out = next(
-                part.split(":")[0] for part in cmd if part.endswith(":/output")
-            )
-            if write_bit:
-                (Path(out) / "design.bit").write_bytes(BIT)
-            if result is not None:
-                (Path(out) / "result.json").write_text(json.dumps(result))
-            if litex_log is not None:
-                (Path(out) / "litex.log").write_text(litex_log)
-                (Path(out) / "stage_timeline.jsonl").write_text(TIMELINE)
-            return subprocess.CompletedProcess(cmd, run_rc, "ok", "stage log")
+        if (answer := containers.handle(cmd, text=text, **kw)) is not None:
+            return answer
         raise AssertionError(cmd)
 
     monkeypatch.setattr(_local_bitstream.shutil, "which", lambda _: "/usr/bin/docker")
@@ -269,15 +273,13 @@ def test_build_bitstream_bakes_slot_and_writes_manifest(monkeypatch, tmp_path):
         **built.manifest, "sources": [{"path": "design.py", "sha256": sha}],
     }
     assert "sources" not in built.manifest
-    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    run = next(c for c in calls if c[:2] == ["docker", "create"])
     assert "--network=none" in run and "sha256:img" in run
     assert run[-5:] == ["/design/design.py", "4", "60000000", "", ""]
-    # Only the design file is mounted, read-only: not its folder.
-    mounts = [run[i + 1] for i, part in enumerate(run) if part == "-v"]
-    assert mounts == [
-        f"{design.resolve()}:/design/design.py:ro",
-        f"{(tmp_path / 'out').resolve()}:/output",
-    ]
+    # Nothing is mounted: only the design file is copied in, not its folder.
+    assert "-v" not in run and "--mount" not in run
+    cp_in = next(c for c in calls if c[:3] == ["docker", "cp", "-"])
+    assert cp_in[3].startswith(_local_bitstream.CONTAINER_PREFIX + "build-")
 
 
 def test_build_bitstream_defaults_to_50mhz(monkeypatch, tmp_path):
@@ -341,7 +343,7 @@ def test_the_build_prefers_the_public_pipeline_and_falls_back(monkeypatch, tmp_p
     design.write_text("# design\n")
     calls = _fake_docker(monkeypatch)
     _local_bitstream.build_bitstream(design, out_dir=tmp_path / "out")
-    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    run = next(c for c in calls if c[:2] == ["docker", "create"])
     assert run[run.index("--entrypoint") + 1] == "/bin/sh"
     launch, script = run[run.index("-c") + 1], run[run.index("-c") + 2]
     assert launch.index("/opt/venv/bin/python") < launch.index("/opt/runner-venv")
@@ -430,7 +432,7 @@ def test_build_without_slot_bakes_none_and_omits_it_from_the_manifest(
     )
     assert "slot_id" not in built.manifest
     assert built.manifest["image_digest"] == "sha256:pinned"
-    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    run = next(c for c in calls if c[:2] == ["docker", "create"])
     assert run[-5:] == ["/design/design.py", "", "50000000", "", ""]
     # A digest handed in is used as is: no second `docker image inspect`.
     assert not any(c[:3] == ["docker", "image", "inspect"] for c in calls)
@@ -555,27 +557,56 @@ def _built(tmp_path):
     return _local_bitstream.LocalBitstream(bit, manifest, "summary")
 
 
-def test_patch_identity_writes_slot_identity_and_manifest(monkeypatch, tmp_path):
-    built = _built(tmp_path)
-    calls = []
+def _patch_containers(monkeypatch, on_start):
+    containers = Containers(on_start)
 
-    def fake_run(cmd, capture_output=True, text=True):
-        calls.append(cmd)
-        out = Path(next(p.split(":")[0] for p in cmd if p.endswith(":/output")))
-        (out / cmd[-1]).write_bytes(PATCHED)
-        return subprocess.CompletedProcess(cmd, 0, "identity patched", "")
+    def fake_run(cmd, text=False, **kw):
+        kw.pop("capture_output", None)
+        answer = containers.handle(cmd, text=text, **kw)
+        if answer is None:
+            raise AssertionError(cmd)
+        return answer
 
     monkeypatch.setattr(_local_bitstream.subprocess, "run", fake_run)
+    return containers
+
+
+def test_patch_identity_writes_slot_identity_and_manifest(monkeypatch, tmp_path):
+    built = _built(tmp_path)
+
+    def on_start(c):
+        # The script works in /output, where the inputs were copied.
+        assert (c.output / "design.bit").read_bytes() == BIT
+        assert (c.output / "identity_3.hex").exists()
+        (c.output / c.argv[-1]).write_bytes(PATCHED)
+        return 0, "identity patched", ""
+
+    containers = _patch_containers(monkeypatch, on_start)
     patched = _local_bitstream.patch_identity(
         built, image="sha256:img", placeholder=PLACEHOLDER,
         slot_id=3, ip="192.168.1.104", mac="02:00:00:00:00:04",
     )
-    (cmd,) = calls
+    (c,) = containers.created
+    name = c.name
+    assert name.startswith(_local_bitstream.CONTAINER_PREFIX + "patch-")
+    assert [cmd[:2] + cmd[2:3] for cmd in containers.calls] == [
+        ["docker", "create", "--name"],
+        ["docker", "cp", "-"],
+        ["docker", "start", "-a"],
+        ["docker", "cp", f"{name}:/output"],
+        ["docker", "rm", "-f"],
+    ]
+    cmd = c.create
     assert cmd[-4:] == [
         "design.bit", "identity_placeholder.hex", "identity_3.hex",
         "design.slot3.bit",
     ]
-    assert "--network=none" in cmd and "sha256:img" in cmd
+    assert "--network=none" in cmd and "sha256:img" in cmd and "-v" not in cmd
+    assert set(c.copied_in) == {
+        "/output/design.bit", "/output/identity_placeholder.hex",
+        "/output/identity_3.hex",
+    }
+    assert not containers.live  # removed
     out = tmp_path / "out"
     assert built.path.read_bytes() == BIT  # pristine build kept
     assert patched.path == out / "design.slot3.bit"
@@ -592,17 +623,18 @@ def test_patch_identity_writes_slot_identity_and_manifest(monkeypatch, tmp_path)
 
 def test_patch_identity_refuses_when_placeholder_is_missing(monkeypatch, tmp_path):
     built = _built(tmp_path)
-    monkeypatch.setattr(
-        _local_bitstream.subprocess, "run",
-        lambda cmd, **k: subprocess.CompletedProcess(
-            cmd, 2, "", "placeholder identity not found in the bitstream"
-        ),
+    containers = _patch_containers(
+        monkeypatch,
+        lambda c: (2, "", "placeholder identity not found in the bitstream"),
     )
     with pytest.raises(_local_bitstream.IdentityPatchError, match="not found"):
         _local_bitstream.patch_identity(
             built, image="i", placeholder=PLACEHOLDER,
             slot_id=0, ip="192.168.1.101", mac="02:00:00:00:00:01",
         )
+    assert containers.calls[-1][:3] == ["docker", "rm", "-f"]
+    assert not containers.live
+    assert not (tmp_path / "out" / "design.slot0.bit").exists()
 
 
 def test_patch_script_checks_presence_by_diff_not_exit_code():
@@ -921,7 +953,7 @@ def test_build_bitstream_builds_a_bundle_from_out_dir(monkeypatch, tmp_path):
     bundle = source_bundle(top, single_file_raw=True)
     _local_bitstream.build_bitstream(top, out_dir=out, image="sha256:img",
                                      bundle=bundle)
-    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    run = next(c for c in calls if c[:2] == ["docker", "create"])
     assert run[-5] == "/output/project.zip"
     names = zipfile.ZipFile(out / "project.zip").namelist()
     assert sorted(names) == [
@@ -1008,7 +1040,7 @@ def test_build_with_the_counter_asks_the_pipeline_and_records_the_clock(
         design, out_dir=out, sys_clk_freq=60_000_000, solve_cycle_counter=True
     )
 
-    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    run = next(c for c in calls if c[:2] == ["docker", "create"])
     assert "MRG_SOLVE_CYCLE_COUNTER=1" in run
     assert run[-1] == "1"
     assert built.manifest["design_clock_hz"] == 59_999_400.0
@@ -1031,6 +1063,6 @@ def test_without_the_counter_the_manifest_is_unchanged(monkeypatch, tmp_path):
     design.write_text("# design\n")
     calls = _fake_docker(monkeypatch)
     built = _local_bitstream.build_bitstream(design, out_dir=tmp_path / "out")
-    run = next(c for c in calls if c[:2] == ["docker", "run"])
+    run = next(c for c in calls if c[:2] == ["docker", "create"])
     assert not any("MRG_SOLVE_CYCLE_COUNTER" in part for part in run)
     assert "solve_cycle_counter" not in built.manifest

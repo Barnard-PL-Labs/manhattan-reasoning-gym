@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fake_containers import Containers
 
 from manhattan_reasoning_gym import _app, _cli, _client, _local_bitstream, _project
 
@@ -17,13 +18,14 @@ LITEX_LOG = (
 
 
 class FakeDocker:
-    """Stands in for ``docker``/``git``: each ``docker run`` is one build."""
+    """Stands in for ``docker``/``git``: each container started is one build."""
 
     def __init__(self, monkeypatch, digest="sha256:img"):
         self.digest = digest
         self.builds = 0
         self.fail = False
         self.bit = BIT
+        self.containers = Containers(self.start)
         monkeypatch.setattr(
             _local_bitstream.shutil, "which", lambda _: "/usr/bin/docker"
         )
@@ -33,22 +35,23 @@ class FakeDocker:
             lambda image, **kw: subprocess.CompletedProcess([], 0, "", ""),
         )
 
-    def run(self, cmd, capture_output=True, text=True):
+    def run(self, cmd, capture_output=True, text=False, **kw):
         if cmd[:3] == ["docker", "image", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0, self.digest, "")
         if cmd[:2] == ["git", "-C"]:
             return subprocess.CompletedProcess(cmd, 0, "a1b2c3d\n", "")
-        if cmd[:2] == ["docker", "run"]:
-            self.builds += 1
-            out = Path(next(
-                part.split(":")[0] for part in cmd if part.endswith(":/output")
-            ))
-            (out / "litex.log").write_text(LITEX_LOG)
-            if self.fail:
-                return subprocess.CompletedProcess(cmd, 1, "", "Build failed")
-            (out / "design.bit").write_bytes(self.bit)
-            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        if (answer := self.containers.handle(cmd, text=text, **kw)) is not None:
+            return answer
         raise AssertionError(cmd)
+
+    def start(self, container):
+        self.builds += 1
+        out = container.output
+        (out / "litex.log").write_text(LITEX_LOG)
+        if self.fail:
+            return 1, "", "Build failed"
+        (out / "design.bit").write_bytes(self.bit)
+        return 0, "ok", ""
 
 
 @pytest.fixture

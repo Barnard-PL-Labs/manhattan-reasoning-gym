@@ -33,6 +33,12 @@ tag (``...mrg-sandbox:<12-char commit>``), a digest or ``...:latest`` to run a
 different one. An older private ``mrg-local-build`` image still works: the
 build falls back to the pipeline's old import path.
 
+The build containers share no folder with this machine (no bind mounts):
+the inputs are copied into a fresh container, the build runs, and its
+results are copied back out of the container's own ``/output`` into
+``out_dir`` (``_run_container``). Whatever happens to ``out_dir`` while a
+build runs, the build itself only ever writes inside the container.
+
 Local builds have no time limit by default, and the place-and-route memory
 ceiling follows the cloud's (capped at what Docker has); see
 ``build_bitstream``.
@@ -50,12 +56,16 @@ picks ``out_dir``; ``App`` uses ``./build/<app name>/`` by default.
 from __future__ import annotations
 
 import hashlib
+import io
 import ipaddress
 import json
 import os
 import re
 import shutil
 import subprocess
+import tarfile
+import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -479,6 +489,125 @@ def _hex_lines(words: list[int]) -> str:
     return "".join(f"{w:08x}\n" for w in words)
 
 
+# -- containers ------------------------------------------------------------------
+
+#: Every container a local build or slot patch creates is named this, then
+#: its kind and a random suffix (``mrg-local-build-1a2b3c4d5e6f``).
+CONTAINER_PREFIX = "mrg-local-"
+#: The container's own output directory (not a mount): the in-container
+#: scripts write there, and ``_run_container`` copies the results out.
+OUTPUT_DIR = "/output"
+
+
+def _input_tar(files: dict[str, bytes]) -> bytes:
+    """A tar for ``docker cp - CONTAINER:/``: ``OUTPUT_DIR`` and ``files``
+    (absolute container path -> contents), with their folders. The folders
+    are world-writable so an image that runs as a non-root user can still
+    write its results (``docker cp`` makes everything root's)."""
+    now = time.time()
+    names = {OUTPUT_DIR.strip("/")}
+    for path in files:
+        parent = Path(path.strip("/")).parent
+        while str(parent) != ".":
+            names.add(str(parent))
+            parent = parent.parent
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name in sorted(names):
+            info = tarfile.TarInfo(name)
+            info.type, info.mode, info.mtime = tarfile.DIRTYPE, 0o777, now
+            tar.addfile(info)
+        for path, data in files.items():
+            info = tarfile.TarInfo(path.strip("/"))
+            info.size, info.mode, info.mtime = len(data), 0o644, now
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _copy_out(name: str, wanted: tuple[str, ...], out_dir: Path) -> str:
+    """Copy the files in ``wanted`` that the container left in ``OUTPUT_DIR``
+    into ``out_dir`` (created if it is gone). Returns "" or why it couldn't."""
+    proc = subprocess.run(
+        ["docker", "cp", f"{name}:{OUTPUT_DIR}", "-"], capture_output=True
+    )
+    if proc.returncode != 0:
+        return proc.stderr.decode(errors="replace").strip()[-300:]
+    top = Path(OUTPUT_DIR).name
+    try:
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:*") as tar:
+            for member in tar.getmembers():
+                parent, _, base = member.name.rstrip("/").rpartition("/")
+                if parent != top or base not in wanted or not member.isfile():
+                    continue
+                data = tar.extractfile(member)
+                if data is None:
+                    continue
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / base).write_bytes(data.read())
+    except tarfile.TarError as exc:
+        return f"unreadable archive from docker cp: {exc}"
+    return ""
+
+
+def _run_container(
+    kind: str,
+    options: list[str],
+    image: str,
+    argv: list[str],
+    *,
+    inputs: dict[str, bytes],
+    outputs: tuple[str, ...],
+    out_dir: Path,
+) -> subprocess.CompletedProcess:
+    """Run ``image`` with ``argv`` in a fresh container that shares no folder
+    with this machine, then copy its results into ``out_dir``.
+
+    ``docker create`` (with ``options``: platform, network, entrypoint,
+    environment), ``docker cp`` of ``inputs`` (container path -> contents)
+    and an empty ``OUTPUT_DIR`` in, ``docker start -a`` (its stdout, stderr
+    and exit code are the result), then ``docker cp`` of whichever of
+    ``outputs`` exist in ``OUTPUT_DIR`` out -- after a failed run too, so its
+    logs come back. The container is always removed (``docker rm -f``),
+    also when this is interrupted.
+
+    A bind mount of ``out_dir`` used to be the way back, and a build whose
+    host folder was replaced while it ran lost its results to the old one
+    (``FileNotFoundError: /output/...``). It also needs no filesystem shared
+    with the Docker daemon.
+    """
+    name = f"{CONTAINER_PREFIX}{kind}-{uuid.uuid4().hex[:12]}"
+    try:
+        proc = subprocess.run(
+            ["docker", "create", "--name", name, *options, image, *argv],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            return proc
+        copy_in = subprocess.run(
+            ["docker", "cp", "-", f"{name}:/"],
+            input=_input_tar(inputs), capture_output=True,
+        )
+        if copy_in.returncode != 0:
+            return subprocess.CompletedProcess(
+                copy_in.args, copy_in.returncode, "",
+                "could not copy the inputs into the container: "
+                + copy_in.stderr.decode(errors="replace").strip()[-300:],
+            )
+        proc = subprocess.run(
+            ["docker", "start", "-a", name], capture_output=True, text=True
+        )
+        if problem := _copy_out(name, outputs, out_dir):
+            proc.stderr = (
+                (proc.stderr or "")
+                + f"\ncould not copy the results out of the container: {problem}\n"
+            )
+            if proc.returncode == 0:
+                proc.returncode = 1
+        return proc
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True)
+
+
 def patch_identity(
     built: LocalBitstream,
     *,
@@ -499,22 +628,33 @@ def patch_identity(
     unless the placeholder is in the bitstream exactly once.
     """
     out_dir = built.path.parent
-    (out_dir / "identity_placeholder.hex").write_text(_hex_lines(placeholder))
+    placeholder_text = _hex_lines(placeholder)
+    (out_dir / "identity_placeholder.hex").write_text(placeholder_text)
     ident = identity_words(slot_id, ip, mac, placeholder)
     ident_name = f"identity_{slot_id}.hex"
-    (out_dir / ident_name).write_text(_hex_lines(ident))
+    ident_text = _hex_lines(ident)
+    (out_dir / ident_name).write_text(ident_text)
     patched = out_dir / f"design.slot{slot_id}.bit"
-    proc = subprocess.run(
+    proc = _run_container(
+        "patch",
         [
-            "docker", "run", "--rm",
             "--platform", _docker.build_platform(platform), "--network=none",
             "--entrypoint", "/bin/bash",
-            "-v", f"{out_dir}:/output",
-            image, "-c", _PATCH_SCRIPT, "patch",
+        ],
+        image,
+        [
+            "-c", _PATCH_SCRIPT, "patch",
             built.path.name, "identity_placeholder.hex", ident_name, patched.name,
         ],
-        capture_output=True, text=True,
+        inputs={
+            f"{OUTPUT_DIR}/{built.path.name}": built.path.read_bytes(),
+            f"{OUTPUT_DIR}/identity_placeholder.hex": placeholder_text.encode(),
+            f"{OUTPUT_DIR}/{ident_name}": ident_text.encode(),
+        },
+        outputs=(patched.name,),
+        out_dir=out_dir,
     )
+    out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / "build.log", "a") as log:
         log.write(proc.stdout + proc.stderr)
     if proc.returncode != 0 or not patched.exists():
@@ -536,6 +676,11 @@ def patch_identity(
 
 
 # -- build -----------------------------------------------------------------------
+
+
+#: What ``_BUILD_SCRIPT`` leaves in ``OUTPUT_DIR`` for ``out_dir``. A failed
+#: build leaves only the logs it got to.
+_BUILD_OUTPUTS = ("litex.log", "stage_timeline.jsonl", "design.bit", "result.json")
 
 
 def build_bitstream(
@@ -567,9 +712,11 @@ def build_bitstream(
     ``design`` (``supports_bundles`` says whether the image can); ``design``
     still names the project for the manifest's git revision.
 
-    The container sees only what the build needs: the bundle (in
-    ``/output``), or for a single file just that file, mounted read-only.
-    Nothing else in the design's folder is visible to it. ``manifest.json``
+    The container sees only what the build needs, copied in: the bundle (in
+    ``/output``), or for a single file just that file. Nothing else in the
+    design's folder is visible to it, and no host folder is mounted: the
+    results are copied out of the container into ``out_dir`` when it ends
+    (``_run_container``). ``manifest.json``
     lists those files with their sha256 under ``sources``.
 
     ``build_timeout`` caps the gateware stage (yosys + nextpnr), in seconds
@@ -628,31 +775,38 @@ def build_bitstream(
     memory = max_memory_mb or local_max_memory_mb()
     if bundle is not None:
         (out_dir / BUNDLE_NAME).write_bytes(bundle)
-        source = f"/output/{BUNDLE_NAME}"
-        mounts: list[str] = []
+        source = f"{OUTPUT_DIR}/{BUNDLE_NAME}"
+        inputs = {source: bundle}
         sources = bundle_sources(bundle)
     else:
         # Just the file: the rest of its folder stays out of the container.
         source = f"/design/{design.name}"
-        mounts = ["-v", f"{design}:{source}:ro"]
-        sources = [{"path": design.name, "sha256": _sha256(design.read_bytes())}]
+        data = design.read_bytes()
+        inputs = {source: data}
+        sources = [{"path": design.name, "sha256": _sha256(data)}]
 
-    cmd = [
-        "docker", "run", "--rm", "--platform", platform, "--network=none",
+    options = [
+        "--platform", platform, "--network=none",
         "--entrypoint", "/bin/sh",
         "-e", f"BUILD_TIMEOUT_SECONDS={timeout}",
         "-e", f"BUILD_SYNTH_TIMEOUT_SECONDS={NO_BUILD_TIMEOUT}",
         "-e", f"BUILD_MAX_MEMORY_MB={memory}",
         *(["-e", "MRG_SOLVE_CYCLE_COUNTER=1"] if solve_cycle_counter else []),
-        *mounts,
-        "-v", f"{out_dir}:/output",
-        digest, "-c", _LAUNCH, _BUILD_SCRIPT,
+    ]
+    argv = [
+        "-c", _LAUNCH, _BUILD_SCRIPT,
         source, "" if slot_id is None else str(slot_id),
         str(clk), str(timing_target_mhz or ""), top or "",
         *(["1"] if solve_cycle_counter else []),
     ]
     started_at = _utc_now()
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = _run_container(
+        "build", options, digest, argv, inputs=inputs, outputs=_BUILD_OUTPUTS,
+        out_dir=out_dir,
+    )
+    # Replaced or removed while the build ran: the results go to the folder
+    # as it is now.
+    out_dir.mkdir(parents=True, exist_ok=True)
     bit = out_dir / "design.bit"
     summary = build_summary(out_dir, platform)
     log = proc.stdout + proc.stderr

@@ -20,6 +20,19 @@
   `error:` lines add that running the same command again flashes the kept
   bitstream without rebuilding.
 
+### Fixed
+- Local builds (`mrg run --local`) and the build-slot identity patch no longer
+  bind-mount the build folder into the container: the inputs are copied into
+  a fresh container (`docker create` + `docker cp`), and when it ends the
+  results (`design.bit`, `litex.log`, `stage_timeline.jsonl`, `result.json`;
+  a failed build's logs too) are copied back out into the build folder, which
+  is made again if it was removed. A build whose folder was deleted and
+  recreated while it ran failed after place-and-route with
+  `FileNotFoundError: /output/...` (seen on macOS Docker Desktop); it now
+  finishes and writes its results into the new folder. The container is
+  always removed (`docker rm -f`), also on failure or Ctrl-C; its name starts
+  with `mrg-local-build-` (`mrg-local-patch-` for the patch).
+
 ### Changed
 - `mrg run` prints the server's refusal as one `error: ...` line and exits 1
   instead of a traceback: the board quota (`429 board_quota_exceeded`),

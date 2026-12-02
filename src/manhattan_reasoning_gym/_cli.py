@@ -236,6 +236,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.build_timeout = args.build_timeout
     if getattr(args, "build_platform", None) is not None:
         app.build_platform = args.build_platform
+    if getattr(args, "rebuild", False):
+        app.rebuild = True
     if args.api_url:
         app.api_url = args.api_url
     if args.api_key:
@@ -312,7 +314,10 @@ def _refusal_message(exc: Exception) -> str | None:
     if code in _REFUSAL_HINTS:
         lines.append(f"  {_REFUSAL_HINTS[code]}")
     if bitstream is not None:
-        lines.append(f"  the bitstream was built and is kept at {bitstream}")
+        lines.append(
+            f"  the bitstream was built and is kept at {bitstream}; run the "
+            "same command again to flash it (an unchanged design isn't rebuilt)"
+        )
     return "\n".join(lines)
 
 
@@ -1098,6 +1103,11 @@ def main() -> None:
                             "take (default: $MRG_BUILD_TIMEOUT, else no limit)")
     run_p.add_argument("--platform", default=None, dest="build_platform",
                        metavar="PLATFORM", help=_PLATFORM_HELP)
+    run_p.add_argument("--rebuild", action="store_true", dest="rebuild",
+                       help="local builds: build again even if the design "
+                            "and build settings are unchanged since the last "
+                            "build in the build folder (default: reuse it; "
+                            "$MRG_REBUILD=1 always builds)")
     run_p.add_argument("--no-program", action="store_true", dest="no_program",
                        help="skip programming: reconnect to the session you "
                             "hold (its board already has the design)")

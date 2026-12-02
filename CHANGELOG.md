@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Added
+- Local builds reuse the previous build in the build folder when nothing
+  that decides the bitstream changed, instead of building again: the same
+  source files and contents (single file or the multi-file bundle), build
+  image digest, Docker platform, `sys_clk_freq`, timing target, top module,
+  solve-cycle counter setting, build slot (older images that bake it in),
+  and SDK build script. The run prints `design unchanged since the last
+  build; reusing build/<name>/design.bit (use --rebuild to build again)` and
+  uploads the same bitstream and manifest as when it was built. A successful
+  build records its inputs in `build-cache.json` (as a sha256 key); a failed
+  or interrupted build records nothing, and a missing or altered `design.bit`
+  or `manifest.json` builds again. `mrg run --rebuild`, `App(rebuild=True)`
+  or `$MRG_REBUILD=1` always build. `mrg synth`, `mrg pnr` and cloud builds
+  are unchanged.
+- After a refusal that follows a local build (such as the board quota), the
+  `error:` lines add that running the same command again flashes the kept
+  bitstream without rebuilding.
+
 ### Changed
 - `mrg run` prints the server's refusal as one `error: ...` line and exits 1
   instead of a traceback: the board quota (`429 board_quota_exceeded`),

@@ -209,11 +209,23 @@ def test_build_bitstream_bakes_slot_and_writes_manifest(monkeypatch, tmp_path):
         "built_at": built.manifest["built_at"],
         "source_revision": "a1b2c3d",
     }
+    # On disk the manifest also lists the source; the upload manifest doesn't
+    # (the server refuses fields it doesn't know).
     on_disk = json.loads((tmp_path / "out" / "manifest.json").read_text())
-    assert on_disk == built.manifest
+    sha = hashlib.sha256(b"# design\n").hexdigest()
+    assert on_disk == {
+        **built.manifest, "sources": [{"path": "design.py", "sha256": sha}],
+    }
+    assert "sources" not in built.manifest
     run = next(c for c in calls if c[:2] == ["docker", "run"])
     assert "--network=none" in run and "sha256:img" in run
     assert run[-5:] == ["/design/design.py", "4", "60000000", "", ""]
+    # Only the design file is mounted, read-only: not its folder.
+    mounts = [run[i + 1] for i, part in enumerate(run) if part == "-v"]
+    assert mounts == [
+        f"{design.resolve()}:/design/design.py:ro",
+        f"{(tmp_path / 'out').resolve()}:/output",
+    ]
 
 
 def test_build_bitstream_defaults_to_50mhz(monkeypatch, tmp_path):

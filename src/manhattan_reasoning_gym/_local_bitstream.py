@@ -222,6 +222,10 @@ class LocalBitstream:
     manifest: dict
     #: Human-readable timing/utilisation summary ("" if the log had none).
     summary: str = field(default="")
+    #: The files the build saw: ``[{"path", "sha256"}]``, paths as in the
+    #: source bundle. Written to ``manifest.json`` on disk, but not part of
+    #: the upload ``manifest``: the server refuses fields it doesn't know.
+    sources: list = field(default_factory=list)
 
 
 def _image() -> str:
@@ -508,9 +512,12 @@ def patch_identity(
     manifest["bitstream_sha256"] = hashlib.sha256(patched.read_bytes()).hexdigest()
     # manifest.json keeps describing the pristine design.bit next to it.
     (out_dir / f"manifest.slot{slot_id}.json").write_text(
-        json.dumps(manifest, indent=2) + "\n"
+        _manifest_text(manifest, built.sources)
     )
-    return LocalBitstream(path=patched, manifest=manifest, summary=built.summary)
+    return LocalBitstream(
+        path=patched, manifest=manifest, summary=built.summary,
+        sources=built.sources,
+    )
 
 
 # -- build -----------------------------------------------------------------------
@@ -538,6 +545,11 @@ def build_bitstream(
     to ``out_dir/project.zip`` and the pipeline builds that instead of
     ``design`` (``supports_bundles`` says whether the image can); ``design``
     still names the project for the manifest's git revision.
+
+    The container sees only what the build needs: the bundle (in
+    ``/output``), or for a single file just that file, mounted read-only.
+    Nothing else in the design's folder is visible to it. ``manifest.json``
+    lists those files with their sha256 under ``sources``.
 
     ``build_timeout`` caps the gateware stage (yosys + nextpnr), in seconds
     (the image's ``BUILD_TIMEOUT_SECONDS``). None or 0 means no limit. The
@@ -584,10 +596,16 @@ def build_bitstream(
     if max_memory_mb is not None and max_memory_mb <= 0:
         raise ValueError(f"max_memory_mb must be positive, got {max_memory_mb}")
     memory = max_memory_mb or local_max_memory_mb()
-    source = f"/design/{design.name}"
     if bundle is not None:
         (out_dir / BUNDLE_NAME).write_bytes(bundle)
         source = f"/output/{BUNDLE_NAME}"
+        mounts: list[str] = []
+        sources = bundle_sources(bundle)
+    else:
+        # Just the file: the rest of its folder stays out of the container.
+        source = f"/design/{design.name}"
+        mounts = ["-v", f"{design}:{source}:ro"]
+        sources = [{"path": design.name, "sha256": _sha256(design.read_bytes())}]
 
     cmd = [
         "docker", "run", "--rm", "--platform", platform, "--network=none",
@@ -596,7 +614,7 @@ def build_bitstream(
         "-e", f"BUILD_SYNTH_TIMEOUT_SECONDS={NO_BUILD_TIMEOUT}",
         "-e", f"BUILD_MAX_MEMORY_MB={memory}",
         *(["-e", "MRG_SOLVE_CYCLE_COUNTER=1"] if solve_cycle_counter else []),
-        "-v", f"{design.parent}:/design:ro",
+        *mounts,
         "-v", f"{out_dir}:/output",
         digest, "-c", _LAUNCH, _BUILD_SCRIPT,
         source, "" if slot_id is None else str(slot_id),
@@ -643,8 +661,38 @@ def build_bitstream(
         if isinstance(hz, int | float) and not isinstance(hz, bool) and hz > 0:
             manifest["design_clock_hz"] = float(hz)
         manifest["solve_cycle_counter"] = reported.get("solve_cycle_counter") is True
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    return LocalBitstream(path=bit, manifest=manifest, summary=summary)
+    (out_dir / "manifest.json").write_text(_manifest_text(manifest, sources))
+    return LocalBitstream(
+        path=bit, manifest=manifest, summary=summary, sources=sources
+    )
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def bundle_sources(bundle: bytes) -> list[dict]:
+    """The files in a source bundle, in bundle order, with their sha256.
+
+    Paths are as in the bundle (relative to its root); the bundle's own
+    ``mrg-project.json`` is left out.
+    """
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+        return [
+            {"path": info.filename, "sha256": _sha256(archive.read(info))}
+            for info in archive.infolist()
+            if info.filename != "mrg-project.json"
+        ]
+
+
+def _manifest_text(manifest: dict, sources: list) -> str:
+    """``manifest.json``: the upload manifest plus the build's sources."""
+    on_disk = {**manifest, **({"sources": sources} if sources else {})}
+    return json.dumps(on_disk, indent=2) + "\n"
+
 
 
 #: What a build (and a slot patch) writes into ``out_dir``. Cleared before

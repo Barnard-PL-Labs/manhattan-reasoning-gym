@@ -324,11 +324,16 @@ identity ROM):
 
 1. Builds the design in Docker (`--network=none`) **before** asking the server
    for anything, so no reservation can expire however long the build takes.
+   The container sees only the selected sources: the single design file
+   (mounted read-only) or the multi-file source bundle, never the rest of the
+   design's folder.
    Every build is the same for every board: the board's network identity is a
    fixed placeholder that the board host replaces when it flashes the board.
    Output goes to `./build/<app name>/` in the current directory, holding
-   `design.bit`, `manifest.json` (sha256, image digest, git revision),
-   `build.log` and nextpnr's `litex.log`. Each build replaces the previous
+   `design.bit`, `manifest.json` (sha256, image digest, git revision, and
+   under `sources` every file the build used with its sha256, paths as in the
+   bundle), `build.log` and nextpnr's `litex.log` (plus `project.zip` for a
+   multi-file design). `sources` stays on your disk; it isn't uploaded. Each build replaces the previous
    build's files there and leaves other files alone. The bitstream and folder
    paths are printed when the build finishes, and so is a timing/utilisation
    summary (target part, Fmax per clock, resource use, stage times). Choose

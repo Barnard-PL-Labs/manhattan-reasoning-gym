@@ -69,7 +69,13 @@
   files outside the design's folder work too. Before, `--local` refused
   `sources`/`include_dir`. An image whose pipeline can't build bundles (a custom
   `$MRG_LOCAL_BUILD_IMAGE`) is caught before the build: auto mode builds in
-  the cloud with a one-line note, `--local` fails.
+  the cloud with a one-line note, `--local` fails. Selection, limits and
+  errors (missing source, oversized bundle, escaping dependency) are the
+  cloud's own, since both run `source_bundle`. (#49)
+- Local builds no longer mount the design's folder: the container sees only
+  the design file (read-only) or the source bundle. `manifest.json` lists
+  the files the build used with their sha256 under `sources` (kept on disk,
+  not uploaded: the server's manifest schema has no such field).
 
 - Ctrl-C while waiting for a cloud build now says what happened to the job:
   "cancelled build <id> on the server", or, if the cancel request fails,

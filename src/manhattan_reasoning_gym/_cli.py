@@ -83,15 +83,25 @@ def _creds(args: argparse.Namespace) -> tuple[str, str]:
     api_key = (
         args.api_key
         or os.environ.get("MRG_API_KEY")
-        or _credentials.load(api_url)
+        or _credentials.load_or_collect(api_url)
         or ""
     )
     if not api_key:
-        sys.exit(
-            "error: no API key found.\n"
-            "  run 'mrg login', set $MRG_API_KEY, or pass --api-key"
-        )
+        sys.exit(_no_key_message(api_url))
     return api_key, api_url
+
+
+def _no_key_message(api_url: str) -> str:
+    pending = _credentials.load_pending(api_url)
+    if pending:
+        return (
+            "error: not logged in yet: the login link hasn't been approved.\n"
+            f"  open {pending['url']} and click Authorize, then run 'mrg login'"
+        )
+    return (
+        "error: no API key found.\n"
+        "  run 'mrg login', set $MRG_API_KEY, or pass --api-key"
+    )
 
 
 def _creds_optional(args: argparse.Namespace) -> tuple[str, str]:
@@ -107,7 +117,7 @@ def _creds_optional(args: argparse.Namespace) -> tuple[str, str]:
     api_key = (
         args.api_key
         or os.environ.get("MRG_API_KEY")
-        or _credentials.load(api_url)
+        or _credentials.load_or_collect(api_url)
         or ""
     )
     return api_key, api_url
@@ -144,14 +154,75 @@ def _can_open_browser() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-def _link_login(api_url: str, open_browser: bool) -> dict | None:
+def _wait_for_approval(poll_token: str, api_url: str, expires_at: float) -> dict:
+    """Poll until the login is approved; exit if it is cancelled or expires."""
+    print(_c("Waiting for approval... (Ctrl-C to cancel)", _DIM), flush=True)
+    interval = 2
+    deadline = time.monotonic() + max(0.0, expires_at - time.time())
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        try:
+            result = _client.cli_login_poll(poll_token, api_url)
+        except requests.RequestException:
+            continue  # a blip; the login is still there on the next poll
+        status = result.get("status")
+        if status == "ok":
+            return result
+        if status == "denied":
+            _credentials.clear_pending(api_url)
+            sys.exit("error: login was cancelled in the dashboard")
+        if status == "expired":
+            break
+    _credentials.clear_pending(api_url)
+    sys.exit("error: the login link expired; run 'mrg login' again")
+
+
+def _not_yet(url: str, first: bool) -> None:
+    """No terminal: hand over the link and exit, instead of blocking."""
+    lead = "Open this link to log in:" if first else "Not approved yet. Open:"
+    print(
+        f"{lead}\n\n  {url}\n\n"
+        "Click Authorize there, then run 'mrg login' again to finish.",
+        flush=True,
+    )
+    sys.exit(0)
+
+
+def _link_login(api_url: str, open_browser: bool, wait: bool) -> dict | None:
     """Log in by opening a link: approve in the dashboard, where you are
     signed in with GitHub already. Only ever talks to ``api_url``, so it
     works where github.com is out of reach (agent sandboxes, CI proxies).
 
+    ``wait``: block until approved (a terminal). Otherwise print the link and
+    exit; the next ``mrg login`` (or any command needing a key) collects it.
+
     Returns the ``{"api_key", "github_username"}`` result, or None if the
     server doesn't have link login (an older orchestrator).
     """
+    pending = _credentials.load_pending(api_url)
+    if pending is not None:
+        try:
+            result = _client.cli_login_poll(pending["poll_token"], api_url)
+        except requests.RequestException as e:
+            sys.exit(f"error: could not reach {api_url}: {e}")
+        status = result.get("status")
+        if status == "ok":
+            return result
+        if status == "denied":
+            _credentials.clear_pending(api_url)
+            sys.exit(
+                "error: login was cancelled in the dashboard;"
+                " run 'mrg login' again for a new link"
+            )
+        if status == "pending":
+            if not wait:
+                _not_yet(pending["url"], first=False)
+            print(f"\nOpen this link to log in:\n\n  {_c(pending['url'], _BOLD)}\n")
+            return _wait_for_approval(
+                pending["poll_token"], api_url, float(pending["expires_at"])
+            )
+        _credentials.clear_pending(api_url)  # expired: start a new one
+
     try:
         start = _client.cli_login_start(api_url)
     except _client.LinkLoginUnsupported:
@@ -160,30 +231,17 @@ def _link_login(api_url: str, open_browser: bool) -> dict | None:
         sys.exit(f"error: could not start login at {api_url}: {e}")
 
     url = start["url"]
-    print(f"\nOpen this link to log in:\n\n  {_c(url, _BOLD)}\n", flush=True)
+    expires_in = int(start.get("expires_in", 600))
+    _credentials.save_pending(api_url, start["poll_token"], url, expires_in)
     if open_browser and _can_open_browser():
         import webbrowser
 
         with contextlib.suppress(Exception):
             webbrowser.open(url)
-    print(_c("Waiting for approval... (Ctrl-C to cancel)", _DIM), flush=True)
-
-    interval = max(1, int(start.get("interval", 2)))
-    deadline = time.monotonic() + int(start.get("expires_in", 600))
-    while time.monotonic() < deadline:
-        time.sleep(interval)
-        try:
-            result = _client.cli_login_poll(start["poll_token"], api_url)
-        except requests.RequestException:
-            continue  # a blip; the login is still there on the next poll
-        status = result.get("status")
-        if status == "ok":
-            return result
-        if status == "denied":
-            sys.exit("error: login was cancelled in the dashboard")
-        if status == "expired":
-            break
-    sys.exit("error: the login link expired; run 'mrg login' again")
+    if not wait:
+        _not_yet(url, first=True)
+    print(f"\nOpen this link to log in:\n\n  {_c(url, _BOLD)}\n", flush=True)
+    return _wait_for_approval(start["poll_token"], api_url, time.time() + expires_in)
 
 
 def cmd_login(args: argparse.Namespace) -> None:
@@ -204,8 +262,14 @@ def cmd_login(args: argparse.Namespace) -> None:
     # 2. $GITHUB_TOKEN may not be yours to exchange: agent sandboxes and CI
     #    set one that GitHub (or a proxy) only honors from inside. If the
     #    server refuses it, say so and log in another way.
+    #    Not again while a link login is pending: it was refused last time.
     env_token = os.environ.get("GITHUB_TOKEN")
-    if result is None and env_token and not args.client_id:
+    if (
+        result is None
+        and env_token
+        and not args.client_id
+        and _credentials.load_pending(api_url) is None
+    ):
         try:
             result = _client.exchange_github_token(env_token, api_url)
         except requests.HTTPError as e:
@@ -222,7 +286,11 @@ def cmd_login(args: argparse.Namespace) -> None:
     # 3. The default: open a link, approve in the dashboard. --client-id asks
     #    for GitHub's device flow instead.
     if result is None and not args.client_id:
-        result = _link_login(api_url, open_browser=not args.no_browser)
+        result = _link_login(
+            api_url,
+            open_browser=not args.no_browser,
+            wait=args.wait or sys.stdout.isatty(),
+        )
 
     # 4. An older server without link login: GitHub's device flow, run from
     #    here (needs github.com), or paste a token.
@@ -255,6 +323,7 @@ def cmd_login(args: argparse.Namespace) -> None:
         except requests.HTTPError as e:
             sys.exit(_exchange_failure(e))
 
+    _credentials.clear_pending(api_url)
     path = _credentials.save(api_url, result["api_key"], result["github_username"])
     print(
         f"{_c('✓', _GREEN)} logged in as {_c(result['github_username'], _BOLD)} "
@@ -331,12 +400,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         app.api_key = args.api_key
     elif not app.api_key:
         # Fall back to a stored login for the app's orchestrator URL.
-        app.api_key = _credentials.load(app.api_url) or ""
+        app.api_key = _credentials.load_or_collect(app.api_url) or ""
     if not app.api_key:
-        sys.exit(
-            "error: no API key found.\n"
-            "  run 'mrg login', set $MRG_API_KEY, or pass --api-key"
-        )
+        sys.exit(_no_key_message(app.api_url))
 
     if not app._entrypoint:
         sys.exit("error: no @app.local_entrypoint() found in file")
@@ -1207,6 +1273,11 @@ def main() -> None:
     login_p.add_argument(
         "--no-browser", action="store_true", dest="no_browser",
         help="print the login link without opening a browser",
+    )
+    login_p.add_argument(
+        "--wait", action="store_true",
+        help="wait for approval even without a terminal (by default, without "
+             "one, mrg login prints the link and exits; run it again to finish)",
     )
 
     # logout

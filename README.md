@@ -75,10 +75,12 @@ mrg reset                     # free the board when done (async, ~1 min)
   `mrg jobs` is the only way to find its `job_id` without already having it.
 - Rough time budget: `synth` seconds · `pnr` tens of seconds · `mrg run`
   ~2-3 min for the first program · `--no-program` seconds · `reset` ~1 min.
-- `mrg login` prints a link and waits: relay the link to your human, who
-  opens it and clicks **Authorize** in the dashboard. It only talks to the
-  Manhattan Reasoning API, so it works in sandboxes that can't reach
-  github.com. Already have a key? Set `$MRG_API_KEY` and skip login.
+- `mrg login` without a terminal prints a link and exits right away. Give
+  the link to your human; they open it and click **Authorize**. Then run
+  `mrg login` again to finish (any command that needs a key also picks up the
+  approval). It only talks to the Manhattan Reasoning API, so it works in
+  sandboxes that can't reach github.com. Already have a key? Set
+  `$MRG_API_KEY` and skip login.
 
 ## Local feedback — `mrg.build`
 
@@ -455,6 +457,11 @@ github.com is out of reach. Other ways in:
 - `mrg login --client-id <ID>` uses GitHub's device flow instead of the link
   (needs github.com).
 - `--no-browser` prints the link without opening a browser.
+
+At a terminal, `mrg login` waits for you to approve. Without one (an agent,
+CI) it prints the link and exits, and the next `mrg login` (or any command
+that needs a key) finishes the login once it's approved; `--wait` makes it
+wait anyway.
 
 The key is saved to `~/.config/mrg/credentials.json` (mode `0600`, keyed by
 orchestrator URL). Every command resolves the key in this order:

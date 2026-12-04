@@ -37,6 +37,7 @@ def _ns(**kw):
     kw.setdefault("client_id", None)
     kw.setdefault("github_token", None)
     kw.setdefault("no_browser", True)
+    kw.setdefault("wait", True)
     return argparse.Namespace(**kw)
 
 
@@ -274,6 +275,118 @@ def test_start_404_means_unsupported(monkeypatch, code):
     monkeypatch.setattr(_client.requests, "post", lambda *a, **k: Resp())
     with pytest.raises(_client.LinkLoginUnsupported):
         _REAL_START(URL)
+
+
+# ── link login without a terminal: print, exit, collect later ────────────
+
+
+def test_no_terminal_prints_the_link_and_exits(monkeypatch, capsys):
+    polls = _link_server(monkeypatch, [])
+    with pytest.raises(SystemExit) as exc:
+        _cli.cmd_login(_ns(wait=False))
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert _START["url"] in out
+    assert "run 'mrg login' again" in out
+    assert "secret-poll" not in out
+    assert polls == []
+    assert _credentials.load_pending(URL)["poll_token"] == "secret-poll"
+    assert _credentials.load(URL) is None
+
+
+def test_second_login_before_approval_says_not_yet(monkeypatch, capsys):
+    _credentials.save_pending(URL, "secret-poll", _START["url"], 600)
+    _link_server(monkeypatch, ["pending"])
+    monkeypatch.setattr(
+        _client, "cli_login_start",
+        lambda url: pytest.fail("must reuse the pending login"),
+    )
+    with pytest.raises(SystemExit) as exc:
+        _cli.cmd_login(_ns(wait=False))
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "Not approved yet" in out and _START["url"] in out
+    assert _credentials.load_pending(URL) is not None
+
+
+def test_second_login_after_approval_finishes(monkeypatch, capsys):
+    _credentials.save_pending(URL, "secret-poll", _START["url"], 600)
+    _link_server(monkeypatch, ["ok"])
+    _cli.cmd_login(_ns(wait=False))
+    assert _credentials.load(URL) == "mint-link"
+    assert _credentials.load_pending(URL) is None
+    assert "octocat" in capsys.readouterr().out
+
+
+def test_second_login_after_cancel_exits_and_forgets(monkeypatch):
+    _credentials.save_pending(URL, "secret-poll", _START["url"], 600)
+    _link_server(monkeypatch, ["denied"])
+    with pytest.raises(SystemExit) as exc:
+        _cli.cmd_login(_ns(wait=False))
+    assert "cancelled" in str(exc.value.code)
+    assert _credentials.load_pending(URL) is None
+
+
+def test_an_expired_pending_login_starts_a_new_link(monkeypatch, capsys):
+    old_url = "https://app.test/#/cli-login?id=old"
+    _credentials.save_pending(URL, "old-poll", old_url, 600)
+    _link_server(monkeypatch, ["expired"])
+    with pytest.raises(SystemExit):
+        _cli.cmd_login(_ns(wait=False))
+    assert _START["url"] in capsys.readouterr().out
+    assert _credentials.load_pending(URL)["poll_token"] == "secret-poll"
+
+
+def test_github_token_env_is_not_retried_while_a_link_is_pending(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_TOKEN", "proxy-placeholder")
+    monkeypatch.setattr(
+        _client, "exchange_github_token",
+        lambda t, u: pytest.fail("refused last time; don't ask again"),
+    )
+    _credentials.save_pending(URL, "secret-poll", _START["url"], 600)
+    _link_server(monkeypatch, ["ok"])
+    _cli.cmd_login(_ns(wait=False))
+    assert _credentials.load(URL) == "mint-link"
+    assert "GITHUB_TOKEN" not in capsys.readouterr().err
+
+
+def test_a_pending_login_past_its_time_is_ignored():
+    _credentials.save_pending(URL, "secret-poll", _START["url"], -1)
+    assert _credentials.load_pending(URL) is None
+
+
+def test_waiting_resumes_a_pending_login(monkeypatch):
+    _credentials.save_pending(URL, "secret-poll", _START["url"], 600)
+    polls = _link_server(monkeypatch, ["pending", "pending", "ok"])
+    _cli.cmd_login(_ns(wait=True))
+    assert polls == ["secret-poll"] * 3
+    assert _credentials.load(URL) == "mint-link"
+
+
+def test_any_command_collects_an_approved_login(monkeypatch, capsys):
+    _credentials.save_pending(URL, "secret-poll", _START["url"], 600)
+    _link_server(monkeypatch, ["ok"])
+    assert _cli._creds(_ns()) == ("mint-link", URL)
+    assert _credentials.load(URL) == "mint-link"
+    assert _credentials.load_pending(URL) is None
+    assert "logged in as octocat" in capsys.readouterr().err
+
+
+def test_a_command_before_approval_points_at_the_link(monkeypatch):
+    _credentials.save_pending(URL, "secret-poll", _START["url"], 600)
+    _link_server(monkeypatch, ["pending"])
+    with pytest.raises(SystemExit) as exc:
+        _cli._creds(_ns())
+    message = str(exc.value.code)
+    assert "hasn't been approved" in message and _START["url"] in message
+
+
+def test_the_pending_file_is_private():
+    import stat
+
+    _credentials.save_pending(URL, "secret-poll", _START["url"], 600)
+    mode = stat.S_IMODE(_credentials._pending_path().stat().st_mode)
+    assert mode == 0o600
 
 
 # ── logout ─────────────────────────────────────────────────────────────────

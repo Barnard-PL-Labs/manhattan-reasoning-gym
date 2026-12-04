@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import importlib.util
 import json
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -124,16 +126,108 @@ def _load_user_module(path: str):
 
 # ── subcommand handlers ──────────────────────────────────────────────────────
 
+def _exchange_failure(e: requests.HTTPError) -> str:
+    status = e.response.status_code if e.response is not None else "?"
+    detail = ""
+    try:
+        detail = e.response.json().get("detail", {}).get("message", "")
+    except Exception:
+        pass
+    return f"error: token exchange failed ({status}). {detail}".rstrip()
+
+
+def _can_open_browser() -> bool:
+    """Whether a graphical browser is likely: never a console one (lynx,
+    w3m) in a headless sandbox, which would take over the terminal."""
+    if sys.platform in ("darwin", "win32"):
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _link_login(api_url: str, open_browser: bool) -> dict | None:
+    """Log in by opening a link: approve in the dashboard, where you are
+    signed in with GitHub already. Only ever talks to ``api_url``, so it
+    works where github.com is out of reach (agent sandboxes, CI proxies).
+
+    Returns the ``{"api_key", "github_username"}`` result, or None if the
+    server doesn't have link login (an older orchestrator).
+    """
+    try:
+        start = _client.cli_login_start(api_url)
+    except _client.LinkLoginUnsupported:
+        return None
+    except requests.RequestException as e:
+        sys.exit(f"error: could not start login at {api_url}: {e}")
+
+    url = start["url"]
+    print(f"\nOpen this link to log in:\n\n  {_c(url, _BOLD)}\n", flush=True)
+    if open_browser and _can_open_browser():
+        import webbrowser
+
+        with contextlib.suppress(Exception):
+            webbrowser.open(url)
+    print(_c("Waiting for approval... (Ctrl-C to cancel)", _DIM), flush=True)
+
+    interval = max(1, int(start.get("interval", 2)))
+    deadline = time.monotonic() + int(start.get("expires_in", 600))
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        try:
+            result = _client.cli_login_poll(start["poll_token"], api_url)
+        except requests.RequestException:
+            continue  # a blip; the login is still there on the next poll
+        status = result.get("status")
+        if status == "ok":
+            return result
+        if status == "denied":
+            sys.exit("error: login was cancelled in the dashboard")
+        if status == "expired":
+            break
+    sys.exit("error: the login link expired; run 'mrg login' again")
+
+
 def cmd_login(args: argparse.Namespace) -> None:
     import requests
 
     from . import _oauth
 
     api_url = args.api_url or _client.DEFAULT_API_URL
+    result = None
 
-    # Token source: explicit PAT > GitHub OAuth device flow (browser) > PAT paste.
-    github_token = args.github_token or os.environ.get("GITHUB_TOKEN")
-    if not github_token:
+    # 1. An explicit PAT is exchanged as given; a failure is final.
+    if args.github_token:
+        try:
+            result = _client.exchange_github_token(args.github_token, api_url)
+        except requests.HTTPError as e:
+            sys.exit(_exchange_failure(e))
+
+    # 2. $GITHUB_TOKEN may not be yours to exchange: agent sandboxes and CI
+    #    set one that GitHub (or a proxy) only honors from inside. If the
+    #    server refuses it, say so and log in another way.
+    env_token = os.environ.get("GITHUB_TOKEN")
+    if result is None and env_token and not args.client_id:
+        try:
+            result = _client.exchange_github_token(env_token, api_url)
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status not in (401, 403):
+                sys.exit(_exchange_failure(e))
+            print(
+                f"{_c('warning:', _YELLOW)} the server refused $GITHUB_TOKEN"
+                f" ({status}); logging in with a link instead",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    # 3. The default: open a link, approve in the dashboard. --client-id asks
+    #    for GitHub's device flow instead.
+    if result is None and not args.client_id:
+        result = _link_login(api_url, open_browser=not args.no_browser)
+
+    # 4. An older server without link login: GitHub's device flow, run from
+    #    here (needs github.com), or paste a token.
+    if result is None:
+        github_token = None
         client_id = (
             args.client_id
             or os.environ.get("MRG_GITHUB_CLIENT_ID")
@@ -154,19 +248,12 @@ def cmd_login(args: argparse.Namespace) -> None:
                 "Create one at: https://github.com/settings/tokens"
             )
             github_token = getpass.getpass("GitHub token: ").strip()
-    if not github_token:
-        sys.exit("error: no GitHub token provided")
-
-    try:
-        result = _client.exchange_github_token(github_token, api_url)
-    except requests.HTTPError as e:
-        status = e.response.status_code if e.response is not None else "?"
-        detail = ""
+        if not github_token:
+            sys.exit("error: no GitHub token provided")
         try:
-            detail = e.response.json().get("detail", {}).get("message", "")
-        except Exception:
-            pass
-        sys.exit(f"error: token exchange failed ({status}). {detail}".rstrip())
+            result = _client.exchange_github_token(github_token, api_url)
+        except requests.HTTPError as e:
+            sys.exit(_exchange_failure(e))
 
     path = _credentials.save(api_url, result["api_key"], result["github_username"])
     print(
@@ -1106,7 +1193,7 @@ def main() -> None:
     # login
     login_p = sub.add_parser(
         "login", parents=[common],
-        help="exchange a GitHub token for an API key and store it",
+        help="log in (open a link and approve) and store an API key",
     )
     login_p.add_argument(
         "--github-token", default=None, dest="github_token", metavar="TOKEN",
@@ -1114,8 +1201,12 @@ def main() -> None:
     )
     login_p.add_argument(
         "--client-id", default=None, dest="client_id", metavar="ID",
-        help="GitHub OAuth App client id for device flow "
-             "(default: $MRG_GITHUB_CLIENT_ID)",
+        help="use GitHub's device flow with this OAuth App client id "
+             "instead of the link (needs github.com)",
+    )
+    login_p.add_argument(
+        "--no-browser", action="store_true", dest="no_browser",
+        help="print the login link without opening a browser",
     )
 
     # logout

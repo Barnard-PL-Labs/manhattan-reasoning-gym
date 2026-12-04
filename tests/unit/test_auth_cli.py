@@ -6,6 +6,7 @@ import requests
 from manhattan_reasoning_gym import _cli, _client, _credentials
 
 URL = "https://api.test"
+_REAL_START = _client.cli_login_start
 
 
 @pytest.fixture(autouse=True)
@@ -19,7 +20,15 @@ def isolated_config(tmp_path, monkeypatch):
     # Neutralize the baked-in client id so tests pick the path explicitly and
     # never touch real GitHub; device-flow tests set client_id themselves.
     monkeypatch.setattr(_oauth, "DEFAULT_CLIENT_ID", "")
+    # An older server (no link login) unless a test says otherwise, and no
+    # real sleeping while polling.
+    monkeypatch.setattr(_client, "cli_login_start", _unsupported)
+    monkeypatch.setattr(_cli.time, "sleep", lambda _s: None)
     return tmp_path
+
+
+def _unsupported(api_url):
+    raise _client.LinkLoginUnsupported(api_url)
 
 
 def _ns(**kw):
@@ -27,6 +36,7 @@ def _ns(**kw):
     kw.setdefault("api_key", None)
     kw.setdefault("client_id", None)
     kw.setdefault("github_token", None)
+    kw.setdefault("no_browser", True)
     return argparse.Namespace(**kw)
 
 
@@ -115,6 +125,155 @@ def test_login_exchange_failure_exits_and_stores_nothing(monkeypatch):
     with pytest.raises(SystemExit):
         _cli.cmd_login(_ns(github_token="ghp_fake"))
     assert _credentials.load(URL) is None
+
+
+# ── link login ─────────────────────────────────────────────────────────────
+
+_START = {
+    "url": "https://app.test/#/cli-login?id=abc",
+    "poll_token": "secret-poll",
+    "interval": 2,
+    "expires_in": 600,
+}
+
+
+def _link_server(monkeypatch, statuses):
+    """Fake /auth/cli: start succeeds; each poll returns the next status."""
+    polls = []
+    monkeypatch.setattr(_client, "cli_login_start", lambda url: dict(_START))
+
+    def poll(token, url):
+        polls.append(token)
+        status = statuses.pop(0)
+        if isinstance(status, Exception):
+            raise status
+        if status == "ok":
+            return {
+                "status": "ok",
+                "api_key": "mint-link",
+                "github_username": "octocat",
+            }
+        return {"status": status}
+
+    monkeypatch.setattr(_client, "cli_login_poll", poll)
+    return polls
+
+
+def test_link_login_is_the_default(monkeypatch, capsys):
+    polls = _link_server(monkeypatch, ["pending", "pending", "ok"])
+    _cli.cmd_login(_ns())
+    out = capsys.readouterr().out
+    assert _START["url"] in out
+    assert "secret-poll" not in out
+    assert polls == ["secret-poll"] * 3
+    assert _credentials.load(URL) == "mint-link"
+    assert "octocat" in out
+
+
+def test_link_login_rides_out_a_network_blip(monkeypatch):
+    _link_server(monkeypatch, [requests.ConnectionError("blip"), "ok"])
+    _cli.cmd_login(_ns())
+    assert _credentials.load(URL) == "mint-link"
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [("denied", "cancelled"), ("expired", "expired")],
+)
+def test_link_login_denied_or_expired_exits(monkeypatch, status, message):
+    _link_server(monkeypatch, ["pending", status])
+    with pytest.raises(SystemExit) as exc:
+        _cli.cmd_login(_ns())
+    assert message in str(exc.value.code)
+    assert _credentials.load(URL) is None
+
+
+def test_link_login_gives_up_at_the_deadline(monkeypatch):
+    _link_server(monkeypatch, ["pending"] * 10)
+    ticks = iter(range(0, 10_000, 400))
+    monkeypatch.setattr(_cli.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(SystemExit) as exc:
+        _cli.cmd_login(_ns())
+    assert "expired" in str(exc.value.code)
+
+
+def test_link_login_start_failure_exits(monkeypatch):
+    def down(url):
+        raise requests.ConnectionError("no route")
+
+    monkeypatch.setattr(_client, "cli_login_start", down)
+    with pytest.raises(SystemExit) as exc:
+        _cli.cmd_login(_ns())
+    assert "could not start login" in str(exc.value.code)
+
+
+def test_refused_github_token_env_falls_through_to_link(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_TOKEN", "proxy-placeholder")
+    resp = requests.Response()
+    resp.status_code = 403
+
+    def refuse(token, url):
+        raise requests.HTTPError(response=resp)
+
+    monkeypatch.setattr(_client, "exchange_github_token", refuse)
+    _link_server(monkeypatch, ["ok"])
+    _cli.cmd_login(_ns())
+    assert "refused $GITHUB_TOKEN" in capsys.readouterr().err
+    assert _credentials.load(URL) == "mint-link"
+
+
+def test_github_token_env_server_error_still_exits(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_env")
+    resp = requests.Response()
+    resp.status_code = 500
+
+    def broken(token, url):
+        raise requests.HTTPError(response=resp)
+
+    monkeypatch.setattr(_client, "exchange_github_token", broken)
+    _link_server(monkeypatch, ["ok"])
+    with pytest.raises(SystemExit):
+        _cli.cmd_login(_ns())
+    assert _credentials.load(URL) is None
+
+
+def test_client_id_skips_the_link(monkeypatch):
+    from manhattan_reasoning_gym import _oauth
+
+    def no_link(url):
+        raise AssertionError("--client-id asks for the device flow")
+
+    monkeypatch.setattr(_client, "cli_login_start", no_link)
+    monkeypatch.setattr(_oauth, "device_flow_token", lambda cid, **k: "gho")
+    monkeypatch.setattr(
+        _client, "exchange_github_token",
+        lambda t, u: {"api_key": "dev", "github_username": "u"},
+    )
+    _cli.cmd_login(_ns(client_id="cid123"))
+    assert _credentials.load(URL) == "dev"
+
+
+def test_older_server_falls_back_to_device_flow(monkeypatch):
+    from manhattan_reasoning_gym import _oauth
+
+    monkeypatch.setattr(_oauth, "DEFAULT_CLIENT_ID", "builtin")
+    monkeypatch.setattr(_oauth, "device_flow_token", lambda cid, **k: "gho")
+    monkeypatch.setattr(
+        _client, "exchange_github_token",
+        lambda t, u: {"api_key": "dev", "github_username": "u"},
+    )
+    _cli.cmd_login(_ns())
+    assert _credentials.load(URL) == "dev"
+
+
+@pytest.mark.parametrize("code", [404, 405])
+def test_start_404_means_unsupported(monkeypatch, code):
+    class Resp:
+        status_code = code
+
+    monkeypatch.setattr(_client.requests, "post", lambda *a, **k: Resp())
+    with pytest.raises(_client.LinkLoginUnsupported):
+        _REAL_START(URL)
 
 
 # ── logout ─────────────────────────────────────────────────────────────────

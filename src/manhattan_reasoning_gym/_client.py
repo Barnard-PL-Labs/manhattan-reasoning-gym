@@ -119,6 +119,38 @@ def exchange_github_token(github_token: str, api_url: str) -> dict:
     return resp.json()
 
 
+class LinkLoginUnsupported(Exception):
+    """The orchestrator has no link login (``/auth/cli``): an older server."""
+
+
+def cli_login_start(api_url: str) -> dict:
+    """Start a link login (POST /auth/cli/start).
+
+    Returns ``{"url", "poll_token", "interval", "expires_in"}``. Raises
+    ``LinkLoginUnsupported`` if the server doesn't have it.
+    """
+    resp = requests.post(f"{api_url}/auth/cli/start", timeout=_REQUEST_TIMEOUT)
+    if resp.status_code in (404, 405):
+        raise LinkLoginUnsupported(api_url)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def cli_login_poll(poll_token: str, api_url: str) -> dict:
+    """Ask where a link login stands (POST /auth/cli/poll).
+
+    Returns ``{"status": "pending" | "ok" | "denied" | "expired", ...}``;
+    ``"ok"`` carries ``api_key`` and ``github_username``.
+    """
+    resp = requests.post(
+        f"{api_url}/auth/cli/poll",
+        json={"poll_token": poll_token},
+        timeout=_REQUEST_TIMEOUT,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
 def revoke_key(api_key: str, api_url: str) -> None:
     """Revoke the calling user's API key (DELETE /auth/keys/me)."""
     resp = requests.delete(

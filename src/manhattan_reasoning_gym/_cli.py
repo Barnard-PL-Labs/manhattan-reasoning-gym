@@ -96,7 +96,8 @@ def _no_key_message(api_url: str) -> str:
     if pending:
         return (
             "error: not logged in yet: the login link hasn't been approved.\n"
-            f"  open {pending['url']} and click Authorize, then run 'mrg login'"
+            f"  open {pending['url']} and click Authorize,\n"
+            "  then run 'mrg login --wait' (it returns once approved)"
         )
     return (
         "error: no API key found.\n"
@@ -182,7 +183,8 @@ def _not_yet(url: str, first: bool) -> None:
     lead = "Open this link to log in:" if first else "Not approved yet. Open:"
     print(
         f"{lead}\n\n  {url}\n\n"
-        "Click Authorize there, then run 'mrg login' again to finish.",
+        "Click Authorize there. To finish, run 'mrg login --wait': it returns\n"
+        "as soon as the link is approved (the link lasts 10 minutes).",
         flush=True,
     )
     sys.exit(0)
@@ -1277,7 +1279,8 @@ def main() -> None:
     login_p.add_argument(
         "--wait", action="store_true",
         help="wait for approval even without a terminal (by default, without "
-             "one, mrg login prints the link and exits; run it again to finish)",
+             "one, mrg login prints the link and exits; then 'mrg login --wait' "
+             "finishes as soon as it's approved)",
     )
 
     # logout

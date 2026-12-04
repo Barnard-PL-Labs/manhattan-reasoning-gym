@@ -287,7 +287,7 @@ def test_no_terminal_prints_the_link_and_exits(monkeypatch, capsys):
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert _START["url"] in out
-    assert "run 'mrg login' again" in out
+    assert "run 'mrg login --wait'" in out
     assert "secret-poll" not in out
     assert polls == []
     assert _credentials.load_pending(URL)["poll_token"] == "secret-poll"

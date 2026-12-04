@@ -76,9 +76,10 @@ mrg reset                     # free the board when done (async, ~1 min)
 - Rough time budget: `synth` seconds · `pnr` tens of seconds · `mrg run`
   ~2-3 min for the first program · `--no-program` seconds · `reset` ~1 min.
 - `mrg login` without a terminal prints a link and exits right away. Give
-  the link to your human; they open it and click **Authorize**. Then run
-  `mrg login` again to finish (any command that needs a key also picks up the
-  approval). It only talks to the Manhattan Reasoning API, so it works in
+  the link to your human; they open it and click **Authorize**. Right after
+  showing the link, run `mrg login --wait`: it returns as soon as they approve
+  (allow up to 10 minutes; run it in the background if your shell times out
+  sooner). Any command that needs a key also picks up an approval. It only talks to the Manhattan Reasoning API, so it works in
   sandboxes that can't reach github.com. Already have a key? Set
   `$MRG_API_KEY` and skip login.
 

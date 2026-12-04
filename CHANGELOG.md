@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 (2026-12-04)
+
+### Changed
+- Without a terminal, `mrg login` now says to run `mrg login --wait` next,
+  which returns as soon as the link is approved. An agent can show you the
+  link and carry on by itself once you click Authorize, without you having
+  to tell it you're done.
+
 ## 0.7.0 (2026-12-04)
 
 ### Changed

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0 (2026-12-04)
+
+### Changed
+- `mrg login` now logs in by opening a link: it prints a dashboard link,
+  you approve there (signed in with GitHub as usual), and the CLI gets a new
+  API key. It only talks to the Manhattan Reasoning API, so it works in
+  agent sandboxes, Codespaces and CI where github.com is out of reach. Needs
+  a server with `/auth/cli`; against an older one it falls back to GitHub's
+  device flow as before. `--no-browser` prints the link without opening a
+  browser.
+- Without a terminal (an agent, CI), `mrg login` prints the link and exits
+  instead of waiting, keeping the pending login next to the credentials
+  (mode 0600). The next `mrg login`, or any command that needs a key,
+  finishes the login once it's approved. At a terminal it waits as before;
+  `--wait` waits anyway.
+- A `$GITHUB_TOKEN` the server refuses (401/403), such as an agent
+  sandbox's proxy placeholder, now prints a warning and falls through to the
+  link instead of exiting. It isn't retried while a link login is pending.
+- `--client-id` now selects GitHub's device flow explicitly.
+
 ## 0.6.3 (2026-12-02)
 
 ### Added

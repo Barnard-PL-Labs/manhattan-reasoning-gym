@@ -329,7 +329,10 @@ class App:
         # Left empty if none found; the CLI re-checks before running, and
         # programmatic callers can set .api_key later.
         self.api_key = (
-            api_key or os.environ.get("MRG_API_KEY") or _credentials.load(api_url) or ""
+            api_key
+            or os.environ.get("MRG_API_KEY")
+            or _credentials.load_or_collect(api_url)
+            or ""
         )
         self._entrypoint: Callable | None = None
         self._platform: str | None = None  # resolved by _program_local()

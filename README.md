@@ -75,11 +75,12 @@ mrg reset                     # free the board when done (async, ~1 min)
   `mrg jobs` is the only way to find its `job_id` without already having it.
 - Rough time budget: `synth` seconds · `pnr` tens of seconds · `mrg run`
   ~2-3 min for the first program · `--no-program` seconds · `reset` ~1 min.
-- `mrg login` with no flags is an interactive GitHub device flow. Headless,
-  prefer `$MRG_API_KEY`, or `mrg login --github-token <PAT>` (also reads
-  `$GITHUB_TOKEN`) with a **no-scope** PAT — it's only used to read your
-  username. If you must run the device flow from a non-tty context, relay the
-  printed URL + code to a human.
+- `mrg login` without a terminal prints a link and exits right away. Give
+  the link to your human; they open it and click **Authorize**. Then run
+  `mrg login` again to finish (any command that needs a key also picks up the
+  approval). It only talks to the Manhattan Reasoning API, so it works in
+  sandboxes that can't reach github.com. Already have a key? Set
+  `$MRG_API_KEY` and skip login.
 
 ## Local feedback — `mrg.build`
 
@@ -439,13 +440,28 @@ In Python, `mrg.cloud.App(...)` builds the same way (auto by default);
 
 ## Authentication (cloud only)
 
-API requests authenticate with an opaque API key sent as `X-API-Key`. You obtain
-one by exchanging a GitHub identity — the orchestrator verifies you against its
-allowlist and mints a key.
+API requests authenticate with an opaque API key sent as `X-API-Key`.
 
 ```bash
-mrg login       # GitHub device flow (or paste a no-scope PAT), then you're set
+mrg login       # prints a link: open it, click Authorize, and you're set
 ```
+
+The link opens the dashboard, where you sign in with GitHub (the allowlist is
+checked there) and approve. `mrg login` only ever talks to the Manhattan
+Reasoning API, so it works in agent sandboxes, Codespaces and CI where
+github.com is out of reach. Other ways in:
+
+- `mrg login --github-token <PAT>` exchanges a **no-scope** GitHub token
+  (`$GITHUB_TOKEN` is tried too; if the server refuses it, `mrg login` falls
+  back to the link).
+- `mrg login --client-id <ID>` uses GitHub's device flow instead of the link
+  (needs github.com).
+- `--no-browser` prints the link without opening a browser.
+
+At a terminal, `mrg login` waits for you to approve. Without one (an agent,
+CI) it prints the link and exits, and the next `mrg login` (or any command
+that needs a key) finishes the login once it's approved; `--wait` makes it
+wait anyway.
 
 The key is saved to `~/.config/mrg/credentials.json` (mode `0600`, keyed by
 orchestrator URL). Every command resolves the key in this order:
@@ -475,7 +491,7 @@ the variable.
 | Variable | What it sets | Default |
 |---|---|---|
 | `MRG_API_KEY` | API key for the cloud | the key `mrg login` stored |
-| `MRG_GITHUB_CLIENT_ID` | GitHub OAuth app `mrg login` uses for the device flow (`--client-id`) | the SDK's built-in app |
+| `MRG_GITHUB_CLIENT_ID` | GitHub OAuth app for the device flow (`--client-id`, or a server without link login) | the SDK's built-in app |
 | `MRG_TRANSPORT` | How `read`/`write` reach the board: `websocket` or `http` (`App(transport=...)`, `--transport`) | `websocket` |
 | `MRG_POLL_TIMEOUT` | Seconds to wait for a cloud build to finish and flash (`App(poll_timeout=...)`). Set it and it wins over the server's suggested deadline | 14400 (4 h), or the server's `poll_deadline_s` for the job when longer (time the job waits queued doesn't count) |
 | `MRG_SYS_CLK_FREQ` | SoC compute clock in Hz (`App(sys_clk_freq=...)`, `--sys-clk`) | 50000000 |
